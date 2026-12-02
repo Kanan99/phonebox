@@ -34,6 +34,8 @@
 - Work tracks: once a widget has sections it shows only their repositories: **Show active repositories in no section
   (Other)** is now **Only while no sections are set** (new default), **Always** or **Never**. While no widget shows
   Other, the agent asks GitHub only for the listed repositories, not for the account's others.
+- Work tracks: an unexpected error inside the agent no longer leaves the widget on "Asking GitHub…" for ever while
+  polling every 15 seconds: it is shown under **!**, the poll backs off, and the agent logs it as a warning.
 - Home Assistant dashboard: an open dashboard no longer loads again every few minutes, nor when the phone turns upright
   or back. With a `.local` address the agent asked Windows for any address of the name, which often answered with its
   IPv6 addresses alone; the IPv4 address to try then came and went, and each change built the panel's pages again. The

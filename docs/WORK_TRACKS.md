@@ -154,6 +154,8 @@ Every 3 minutes, only while an enabled page has the widget, two GraphQL requests
 - GitHub's rate limit comes back with every answer: when fewer than a tenth of the hourly points are left, the next
   poll waits for the reset. Failed polls back off from 3 minutes to an hour and keep the last list on the phone.
 - The panel's Refresh (and `/api/refresh`) polls at once, at most every 30 seconds.
+- An unexpected error inside the agent (a bug, not a GitHub answer) counts as a failed poll: the widget shows it under
+  **!** ("Unexpected error: …"), keeps the last list, backs off like any failure, and the agent's log has the details.
 - `gh` gets 30 seconds per request (GitHub itself stops a request after about 10, answering "… the result of a
   timeout" or 502/504; both count as running out of time). When the details request runs out of time, each repository is asked again on its
   own, so a slow one costs only itself: it shows its error, and after two more timeouts the remaining repositories show

@@ -59,7 +59,7 @@ public sealed class WorkTracksMonitor : BackgroundService
             var wake = Wake.Pending;
             var woke = Wake.Count != seenWake;
             seenWake = Wake.Count;
-            try { if (Due(woke)) await PollAsync(ct); }
+            try { if (Due(woke)) await PollSafelyAsync(ct); }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
             catch (Exception ex) { _log.LogDebug("work tracks: {Msg}", ex.Message); }
             await Wake.Delay(CheckEvery, ct, wake);
@@ -97,6 +97,35 @@ public sealed class WorkTracksMonitor : BackgroundService
         if (body.StartsWith('{')) return new(body, null, false);
         return new(null, "gh: " + (answer.Error.Trim().Split('\n')[0] is { Length: > 0 } e ? e : "exit code " + answer.ExitCode),
             IsRateLimit(answer.Error));
+    }
+
+    /// <summary>
+    /// A poll whose unexpected errors (not GitHub's: those are handled inside) count as a failed poll: shown under "!"
+    /// with the last list kept, backed off like any failure, and logged as a warning. Without this, a bug left "Asking
+    /// GitHub…" on the widget for ever and polled again every 15 seconds.
+    /// </summary>
+    internal async Task PollSafelyAsync(CancellationToken ct)
+    {
+        var keyBefore = _polledKey;
+        try { await PollAsync(ct); }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex)
+        {
+            _log.LogWarning(ex, "work tracks: the poll failed");
+            var now = _time.GetUtcNow();
+            List<string> errors = [];
+            try
+            {
+                var cfg = _config.Get();
+                errors = WorkTracks.Sections(cfg).Errors;
+                // only when the poll failed before recording the list it read: otherwise Due would see an unpolled list
+                // and ask again within 15 seconds. A key it did record stays, so an edit saved meanwhile is still polled.
+                if (_polledKey == keyBefore) _polledKey = Key(cfg);
+            }
+            catch (Exception) { }
+            _lastPoll = now;
+            Fail(now, errors, "Unexpected error: " + WorkTracks.Cut(ex.Message, 160), false);
+        }
     }
 
     /// <summary>One poll: discovery, then the details of the branches in the window (again without a field GitHub lacks).</summary>

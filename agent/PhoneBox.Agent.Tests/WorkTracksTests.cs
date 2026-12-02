@@ -845,6 +845,42 @@ public sealed class WorkTracksTests : IDisposable
     }
 
     [Fact]
+    public async Task AnUnexpectedErrorIsShownAndBacksOff()
+    {
+        // a bug inside the poll, not a GitHub answer (those are handled where they arise): the clock throws once
+        var (_, monitor) = Start(["S: DevResearching/nav"], gh: Gh([]));
+        _time.ThrowNext = true;
+        await monitor.PollSafelyAsync(CancellationToken.None);
+        Assert.Equal("Unexpected error: boom", monitor.Raw!.Error);
+        Assert.Equal(Now + WorkTracksMonitor.PollEvery, monitor.NextPoll); // backed off like a failure: not every 15 seconds
+        Assert.False(monitor.Due(woke: false));
+    }
+
+    [Fact]
+    public async Task AnEditSavedDuringAFailingPollIsStillPolled()
+    {
+        ConfigStore? store = null;
+        var (st, monitor) = Start(["S: DevResearching/nav"], gh: (args, ct) =>
+        {
+            // the user saves new sections while discovery runs; then something unexpected breaks the poll
+            var json = JsonNode.Parse(File.ReadAllText(store!.Path))!;
+            json["pages"]![1]!["widgets"]![0]!["options"]!["sections"] = new JsonArray("S: DevResearching/nav, Kanan99/sim");
+            Assert.Null(store.Save(json.ToJsonString()));
+            // a name without an owner, which GitHub never sends: building the details request then throws
+            return Task.FromResult(new WorkTracksMonitor.GhAnswer(0, Data(new JsonObject
+            {
+                ["viewer"] = new JsonObject { ["login"] = "Kanan99", ["repositories"] = new JsonObject { ["nodes"] = new JsonArray(
+                    Repo("broken", Now.AddHours(-1), branches: [("feat/x", Now.AddHours(-1))])) } },
+            }), ""));
+        });
+        store = st;
+        await monitor.PollSafelyAsync(CancellationToken.None);
+        Assert.StartsWith("Unexpected error", monitor.Raw!.Error);
+        _time.Now = Now.AddSeconds(31);
+        Assert.True(monitor.Due(woke: false)); // the new list has not been polled: it is, after the 30-second gap
+    }
+
+    [Fact]
     public async Task ADiscoveryTimeoutStillFailsThePoll()
     {
         var (_, monitor) = Start(["S: Kanan99/a"], gh: (_, _) => throw new TimeoutException("gh timed out"));
@@ -1704,10 +1740,20 @@ public sealed class WorkTracksTests : IDisposable
         ["message"] = "Could not resolve file for path 'HANDOFF.md'.",
     }));
 
+    /// <summary>An exception type no code in the agent catches by name.</summary>
+    private sealed class StackOverflowGuardException(string message) : Exception(message);
+
     private sealed class FakeTime(DateTimeOffset now) : TimeProvider
     {
         public DateTimeOffset Now { get; set; } = now;
-        public override DateTimeOffset GetUtcNow() => Now;
+        /// <summary>The next GetUtcNow throws (an unexpected error inside a poll).</summary>
+        public bool ThrowNext { get; set; }
+        public override DateTimeOffset GetUtcNow()
+        {
+            if (!ThrowNext) return Now;
+            ThrowNext = false;
+            throw new StackOverflowGuardException("boom");
+        }
         public override TimeZoneInfo LocalTimeZone => TimeZoneInfo.Utc; // the "computer's clock" of the night-time tests
     }
 }
