@@ -594,6 +594,305 @@ public sealed class WorkTracksTests : IDisposable
         Assert.Contains("\"pr\":null", text);
     }
 
+    // ---------------------------------------------------------------- WT-5: more branches, timeouts, per-widget sections
+
+    [Fact]
+    public void DiscoveryAsksForTheNextPageAndKeepsItsCursor()
+    {
+        Assert.Contains("pageInfo { hasNextPage endCursor }", WorkTracksQuery.BuildDiscovery([]).Query);
+        var json = Data(new JsonObject
+        {
+            ["viewer"] = new JsonObject { ["login"] = "Kanan99", ["repositories"] = new JsonObject { ["nodes"] = new JsonArray(
+                Repo("Kanan99/big", Now, branches: [("a", Now)], total: 250, cursor: "Y3Vyc29yOjEwMA=="),
+                Repo("Kanan99/small", Now, branches: [("a", Now)])) } },
+        });
+        var repos = WorkTracksQuery.ParseDiscovery(json, []).Repos;
+        Assert.Equal(("Y3Vyc29yOjEwMA==", true), (repos[0].Cursor, repos[0].More));
+        Assert.Equal((null, false), (repos[1].Cursor, repos[1].More));
+    }
+
+    [Fact]
+    public void TheNextPageIsAskedWithTheCursorAsAVariable()
+    {
+        var big = new WorkTracksQuery.RepoInfo("Kanan99/big", "main", Now, false, [("a", Now)], true, null, "abc\"){x}");
+        var (query, vars) = WorkTracksQuery.BuildMoreRefs([big]);
+        Assert.Contains("m0: repository(owner:$o0, name:$n0) { refs(refPrefix:\"refs/heads/\", first:100, after:$c0)", query);
+        Assert.DoesNotContain("abc", query);
+        Assert.Contains(vars, v => v.Key == "c0" && v.Value == "abc\"){x}");
+    }
+
+    [Fact]
+    public void ANextPageAddsItsBranchesAndAMissingOneIsKeptAndReported()
+    {
+        var a = new WorkTracksQuery.RepoInfo("Kanan99/a", "main", Now, false, [("x", Now)], true, null, "c1");
+        var b = new WorkTracksQuery.RepoInfo("Kanan99/b", "main", Now, false, [("y", Now)], true, null, "c2");
+        var json = Data(new JsonObject
+        {
+            ["m0"] = Repo("Kanan99/a", Now, branches: [("x2", Now.AddHours(-1))], total: 250, cursor: "c1b"),
+            ["m1"] = null,
+        }, new JsonArray(new JsonObject { ["path"] = new JsonArray("m1"), ["message"] = "Something went wrong" }));
+        var (repos, _, error) = WorkTracksQuery.ParseMoreRefs(json, [a, b]);
+        Assert.Equal(["x", "x2"], repos[0].Branches.Select(x => x.Name));
+        Assert.Equal(("c1b", true), (repos[0].Cursor, repos[0].More));
+        Assert.Equal((null, true), (repos[1].Cursor, repos[1].More)); // not asked again, still flagged
+        Assert.Equal("Something went wrong", error);
+    }
+
+    /// <summary>Discovery: the listed Kanan99/big with a recent branch only on page <paramref name="recentOnPage"/> (pages "p1", "p2", …).</summary>
+    private static Func<IReadOnlyList<string>, CancellationToken, Task<WorkTracksMonitor.GhAnswer>> Paged(List<string> queries, int recentOnPage,
+        int pages = 5, bool failPaging = false) => (args, _) =>
+    {
+        var q = args[3];
+        queries.Add(q);
+        string Cursor(int page) => page < pages ? "p" + page : null!;
+        int Total(int page) => page < pages ? 100 * pages : 1; // the last page: GitHub says no next page
+        (string, DateTimeOffset)[] Page(int page) => [($"b{page}", page == recentOnPage ? Now.AddHours(-2) : Now.AddDays(-60))];
+        if (q.Contains("viewer"))
+            return Task.FromResult(new WorkTracksMonitor.GhAnswer(0, Data(new JsonObject
+            {
+                ["viewer"] = new JsonObject { ["login"] = "Kanan99", ["repositories"] = new JsonObject { ["nodes"] = new JsonArray() } },
+                ["l0"] = Repo("Kanan99/big", Now.AddHours(-2), branches: Page(1), total: Total(1), cursor: Cursor(1)),
+            }), ""));
+        if (q.Contains("m0: repository"))
+        {
+            if (failPaging) return Task.FromResult(new WorkTracksMonitor.GhAnswer(1, "", "HTTP 502: Bad Gateway"));
+            var page = int.Parse(args[args.ToList().FindIndex(a => a.StartsWith("c0=")) is var k and >= 0 ? k : 0]["c0=p".Length..]) + 1;
+            return Task.FromResult(new WorkTracksMonitor.GhAnswer(0, Data(new JsonObject
+            { ["m0"] = Repo("Kanan99/big", Now, branches: Page(page), total: Total(page), cursor: Cursor(page)) }), ""));
+        }
+        var alias = SimAlias(q.Replace("Kanan99/big", ""));
+        var details = new JsonObject();
+        for (var b = 0; args.Contains($"-f") && args.Any(a => a.StartsWith($"r0_{b}=")); b++) details["b" + b] = Detail(Now.AddHours(-2), "work");
+        return Task.FromResult(new WorkTracksMonitor.GhAnswer(0, Data(new JsonObject { [alias] = details }), ""));
+    };
+
+    [Fact]
+    public async Task ARecentBranchOnTheThirdPageIsFound()
+    {
+        var queries = new List<string>();
+        var (_, monitor) = Start(["S: Kanan99/big"], gh: Paged(queries, recentOnPage: 3));
+        await monitor.PollAsync(CancellationToken.None);
+        Assert.Equal(2, queries.Count(q => q.Contains("m0: repository"))); // pages 2 and 3, then no more
+        var big = Assert.Single(monitor.Raw!.Repos);
+        Assert.Equal("b3", Assert.Single(big.Branches).Name);
+        Assert.True(big.More); // 500 branches: beyond the third page is still unread
+        Assert.Equal(3, big.Checked);
+        Assert.Null(monitor.Raw.Error);
+    }
+
+    [Fact]
+    public async Task PagingStopsWhenThereIsNoNextPage()
+    {
+        var queries = new List<string>();
+        var (_, monitor) = Start(["S: Kanan99/big"], gh: Paged(queries, recentOnPage: 2, pages: 2));
+        await monitor.PollAsync(CancellationToken.None);
+        Assert.Equal(1, queries.Count(q => q.Contains("m0: repository")));
+        Assert.False(monitor.Raw!.Repos[0].More);
+        Assert.Equal("b2", Assert.Single(monitor.Raw.Repos[0].Branches).Name);
+    }
+
+    [Fact]
+    public async Task AFailedPageIsANoteNotAFailedPoll()
+    {
+        var queries = new List<string>();
+        var (_, monitor) = Start(["S: Kanan99/big"], gh: Paged(queries, recentOnPage: 1, failPaging: true));
+        await monitor.PollAsync(CancellationToken.None);
+        Assert.Null(monitor.Raw!.Error);
+        Assert.Contains(monitor.Raw.Notes, n => n.StartsWith("More than 100 branches: gh: HTTP 502"));
+        Assert.Equal("b1", Assert.Single(monitor.Raw.Repos[0].Branches).Name);
+        Assert.True(monitor.Raw.Repos[0].More);
+        Assert.Equal(1, monitor.Raw.Repos[0].Checked); // the phone says how many were read, not 300
+    }
+
+    /// <summary>
+    /// Discovery: four listed repositories a, b, c, d, each with one recent branch. Details: the request for several
+    /// repositories times out; one repository alone answers, except those in <paramref name="slow"/>, which time out too.
+    /// </summary>
+    private static Func<IReadOnlyList<string>, CancellationToken, Task<WorkTracksMonitor.GhAnswer>> Slow(List<string> queries, params string[] slow) => (args, _) =>
+    {
+        var q = args[3];
+        queries.Add(q);
+        if (q.Contains("viewer"))
+        {
+            var data = new JsonObject { ["viewer"] = new JsonObject { ["login"] = "Kanan99", ["repositories"] = new JsonObject { ["nodes"] = new JsonArray() } } };
+            var names = "abcd";
+            for (var i = 0; i < 4; i++) data["l" + i] = Repo("Kanan99/" + names[i], Now.AddHours(-i - 1), branches: [("feat/w", Now.AddHours(-i - 1))]);
+            return Task.FromResult(new WorkTracksMonitor.GhAnswer(0, Data(data), ""));
+        }
+        var aliases = System.Text.RegularExpressions.Regex.Matches(q, @"(d\d+): repository").Select(m => m.Groups[1].Value).ToList();
+        var repo = args.First(a => a.StartsWith("n" + aliases[0][1..] + "="))[(aliases[0].Length + 1)..];
+        if (aliases.Count > 1 || slow.Contains(repo)) throw new TimeoutException("gh timed out");
+        return Task.FromResult(new WorkTracksMonitor.GhAnswer(0, Data(new JsonObject { [aliases[0]] = new JsonObject { ["b0"] = Detail(Now.AddHours(-1), "work on " + repo) } }), ""));
+    };
+
+    [Fact]
+    public async Task ATimedOutDetailsRequestIsAskedPerRepository()
+    {
+        var queries = new List<string>();
+        var (_, monitor) = Start(["S: Kanan99/a Kanan99/b Kanan99/c Kanan99/d"], other: false, gh: Slow(queries, "b"));
+        await monitor.PollAsync(CancellationToken.None);
+        var snap = monitor.Raw!;
+        Assert.Null(snap.Error);
+        Assert.Equal(1 + 1 + 4, queries.Count); // discovery, all at once, then each
+        Assert.Equal(["work on a", null, "work on c", "work on d"], snap.Repos.Select(r => r.Branches.FirstOrDefault()?.Subject));
+        Assert.Equal("gh timed out", snap.Repos[1].Error);
+        Assert.Contains(snap.Notes, n => n.Contains("one repository at a time"));
+        Assert.Equal(Now + WorkTracksMonitor.PollEvery, monitor.NextPoll);
+    }
+
+    [Fact]
+    public async Task AfterTwoMoreTimeoutsTheRestAreNotAsked()
+    {
+        var queries = new List<string>();
+        var (_, monitor) = Start(["S: Kanan99/a Kanan99/b Kanan99/c Kanan99/d"], other: false, gh: Slow(queries, "b", "c"));
+        await monitor.PollAsync(CancellationToken.None);
+        Assert.Equal(1 + 1 + 3, queries.Count);
+        Assert.Equal([null, "gh timed out", "gh timed out", "GitHub timed out"], monitor.Raw!.Repos.Select(r => r.Error));
+        Assert.Null(monitor.Raw.Error);
+    }
+
+    [Fact]
+    public async Task GitHubsOwnTimeoutAlsoLeadsToAskingPerRepository()
+    {
+        var queries = new List<string>();
+        var slow = Slow(queries);
+        var (_, monitor) = Start(["S: Kanan99/a Kanan99/b Kanan99/c Kanan99/d"], other: false, gh: (args, ct) =>
+        {
+            if (!args[3].Contains("viewer") && System.Text.RegularExpressions.Regex.Matches(args[3], @"d\d+: repository").Count > 1)
+            {
+                queries.Add(args[3]);
+                return Task.FromResult(new WorkTracksMonitor.GhAnswer(1, """{"data":null,"errors":[{"message":"Something went wrong while executing your query. This may be the result of a timeout, or it could be a GitHub bug."}]}""", ""));
+            }
+            return slow(args, ct);
+        });
+        await monitor.PollAsync(CancellationToken.None);
+        Assert.Null(monitor.Raw!.Error);
+        Assert.Equal(1 + 1 + 4, queries.Count);
+        Assert.All(monitor.Raw.Repos, r => Assert.Single(r.Branches));
+    }
+
+    [Theory]
+    [InlineData("gh timed out", true)]
+    [InlineData("Something went wrong while executing your query. This may be the result of a timeout, or it could be a GitHub bug.", true)]
+    [InlineData("gh: We couldn't respond to your request in time. Sorry about that. (HTTP 504)", true)]
+    [InlineData("gh: HTTP 502: Bad Gateway", true)]
+    [InlineData("gh: API rate limit exceeded", false)]
+    [InlineData("Could not resolve to a Repository", false)]
+    public void TimeoutsAreRecognised(string message, bool timeout) => Assert.Equal(timeout, WorkTracksMonitor.IsTimeout(message));
+
+    [Fact]
+    public async Task WhenNoRepositoryAnswersThePollFailsAndKeepsTheLastList()
+    {
+        var queries = new List<string>();
+        var slow = false;
+        var fast = Slow(queries);
+        var stuck = Slow(queries, "a", "b", "c", "d");
+        var (_, monitor) = Start(["S: Kanan99/a Kanan99/b Kanan99/c Kanan99/d"], other: false, gh: (args, ct) => (slow ? stuck : fast)(args, ct));
+        // a first poll in one go is impossible with Slow (several repositories time out together): per repository, all answer
+        await monitor.PollAsync(CancellationToken.None);
+        Assert.Equal(4, monitor.Raw!.Repos.Count(r => r.Branches.Count == 1));
+        slow = true;
+        _time.Now += TimeSpan.FromMinutes(3);
+        await monitor.PollAsync(CancellationToken.None);
+        Assert.Equal("gh timed out", monitor.Raw.Error);
+        Assert.Equal(4, monitor.Raw.Repos.Count(r => r.Branches.Count == 1)); // the last list stays
+        Assert.Equal(_time.Now + WorkTracksMonitor.PollEvery, monitor.NextPoll); // and the poll backs off as a failure
+    }
+
+    [Fact]
+    public async Task ARateLimitWhileAskingPerRepositoryStopsAndWaits()
+    {
+        var queries = new List<string>();
+        var (_, monitor) = Start(["S: Kanan99/a Kanan99/b Kanan99/c Kanan99/d"], other: false, gh: (args, ct) =>
+        {
+            var q = args[3];
+            if (q.Contains("viewer") || System.Text.RegularExpressions.Regex.Matches(q, @"d\d+: repository").Count > 1) return Slow(queries)(args, ct);
+            queries.Add(q);
+            return Task.FromResult(new WorkTracksMonitor.GhAnswer(1, "", "gh: API rate limit exceeded for user ID 1."));
+        });
+        await monitor.PollAsync(CancellationToken.None);
+        Assert.Equal(1 + 1 + 1, queries.Count); // the first repository alone hit the limit: no more requests
+        Assert.Contains("rate limit", monitor.Raw!.Error);
+    }
+
+    [Fact]
+    public void ANextPageWhoseRefsCameBackNullIsAFailedPage()
+    {
+        var a = new WorkTracksQuery.RepoInfo("Kanan99/a", "main", Now, false, [("x", Now)], true, null, "c1");
+        var json = Data(new JsonObject { ["m0"] = new JsonObject { ["refs"] = null } },
+            new JsonArray(new JsonObject { ["path"] = new JsonArray("m0", "refs"), ["message"] = "Something went wrong while executing your query." }));
+        var (repos, _, error) = WorkTracksQuery.ParseMoreRefs(json, [a]);
+        Assert.Equal((null, true), (repos[0].Cursor, repos[0].More)); // still flagged, not asked again
+        Assert.Equal("Something went wrong while executing your query.", error);
+    }
+
+    [Fact]
+    public async Task AnOldUnlistedRepositoryIsNotPaged()
+    {
+        var queries = new List<string>();
+        var (_, monitor) = Start(["S: DevResearching/nav"], gh: (args, _) =>
+        {
+            queries.Add(args[3]);
+            return Task.FromResult(new WorkTracksMonitor.GhAnswer(0, Data(new JsonObject
+            {
+                ["viewer"] = new JsonObject { ["login"] = "Kanan99", ["repositories"] = new JsonObject { ["nodes"] = new JsonArray(
+                    Repo("Kanan99/old-big", Now.AddDays(-60), branches: [("a", Now.AddDays(-60))], total: 500, cursor: "c")) } },
+                ["l0"] = Repo("DevResearching/nav", Now.AddDays(-50), main: "develop", branches: [("develop", Now.AddDays(-50))]),
+            }), ""));
+        });
+        await monitor.PollAsync(CancellationToken.None);
+        Assert.Single(queries); // discovery only: nothing to page, nothing recent
+    }
+
+    [Fact]
+    public async Task ADiscoveryTimeoutStillFailsThePoll()
+    {
+        var (_, monitor) = Start(["S: Kanan99/a"], gh: (_, _) => throw new TimeoutException("gh timed out"));
+        await monitor.PollAsync(CancellationToken.None);
+        Assert.Equal("gh timed out", monitor.Raw!.Error);
+        Assert.Equal(Now + WorkTracksMonitor.PollEvery, monitor.NextPoll); // the first failure waits 3 minutes, then 6, 12 …
+    }
+
+    [Fact]
+    public async Task AWidgetGetsItsOwnSectionsAndErrors()
+    {
+        var (store, monitor) = Start(["BML: DevResearching/nav, not-a-repo", "DFC: Kanan99/sim"], gh: Gh([]));
+        await monitor.PollAsync(CancellationToken.None);
+        var text = JsonSerializer.Serialize(monitor.ForPhone(store.Get(), null, "p/t"), Web);
+        var node = JsonNode.Parse(text)!;
+        Assert.Equal("BML", (string?)node["widget"]!["sections"]![0]!["name"]);
+        Assert.Equal("DevResearching/nav", (string?)node["widget"]!["sections"]![0]!["repos"]![0]);
+        Assert.Equal("BML: not an owner/repo: not-a-repo", (string?)node["widget"]!["errors"]![0]);
+        Assert.Equal("BML: not an owner/repo: not-a-repo", (string?)node["configErrors"]![0]);
+        // no key, or one that is not a Work tracks widget this phone shows: no "widget", every widget's errors
+        Assert.Null(JsonNode.Parse(JsonSerializer.Serialize(monitor.ForPhone(store.Get()), Web))!["widget"]);
+        Assert.Null(JsonNode.Parse(JsonSerializer.Serialize(monitor.ForPhone(store.Get(), null, "p/other"), Web))!["widget"]);
+    }
+
+    [Fact]
+    public void AWidgetsRepositoryPastTheOverallCapIsReportedOnThatWidget()
+    {
+        var json = JsonSerializer.Serialize(new
+        {
+            pages = new[]
+            {
+                new { id = "home", title = "Home", enabled = true, widgets = new object[]
+                {
+                    new { id = "a", type = "worktracks", x = 0, y = 0, w = 6, h = 6, options = new { sections = new[] { "A: " + string.Join(",", Enumerable.Range(0, 30).Select(i => $"o/r{i}")) } } },
+                    new { id = "b", type = "worktracks", x = 6, y = 0, w = 6, h = 6, options = new { sections = new[] { "B: o/late" } } },
+                } },
+            },
+        });
+        var path = Path.Combine(_dir, Guid.NewGuid().ToString("N") + ".json");
+        File.WriteAllText(path, json);
+        var cfg = new ConfigStore(path).Get();
+        var b = cfg.Widgets(enabledPagesOnly: true).Single(w => w.Id == "b");
+        var (sections, errors) = WorkTracks.WidgetSections(cfg, b);
+        Assert.Equal(["o/late"], sections.Single().Repos);
+        Assert.Equal(["o/late: not polled, only 30 listed repositories are"], errors);
+        Assert.Empty(WorkTracks.WidgetSections(cfg, cfg.Widgets(enabledPagesOnly: true).Single(w => w.Id == "a")).Errors);
+    }
+
     // ---------------------------------------------------------------- WT-3: alerts
 
     /// <summary>A repository state for the alert tracker; a branch's last commit is its "at" (or 0).</summary>
@@ -1077,7 +1376,7 @@ public sealed class WorkTracksTests : IDisposable
     private static string Iso(DateTimeOffset at) => at.ToString("yyyy-MM-ddTHH:mm:ssZ");
 
     private static JsonObject Repo(string name, DateTimeOffset pushed, string main = "main", (string Name, DateTimeOffset At)[]? branches = null,
-        int? total = null, bool archived = false) => new()
+        int? total = null, bool archived = false, string? cursor = null) => new()
         {
             ["nameWithOwner"] = name,
             ["pushedAt"] = Iso(pushed),
@@ -1086,6 +1385,7 @@ public sealed class WorkTracksTests : IDisposable
             ["refs"] = new JsonObject
             {
                 ["totalCount"] = total ?? (branches?.Length ?? 0),
+                ["pageInfo"] = new JsonObject { ["hasNextPage"] = cursor is not null || (total ?? 0) > (branches?.Length ?? 0), ["endCursor"] = cursor },
                 ["nodes"] = new JsonArray((branches ?? []).Select(b => (JsonNode)new JsonObject
                 {
                     ["name"] = b.Name,

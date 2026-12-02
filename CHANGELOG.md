@@ -23,6 +23,10 @@
 - Work tracks: the agent hands the GitHub query to `gh` on standard input instead of its command line, so many branches
   no longer pass Windows' command-line limit (every poll failed from about 80 branches in the window). A GitHub API
   without HANDOFF.md support (`Commit.file`) now turns the HANDOFF lines off as intended instead of failing each poll.
+- Work tracks: a repository with more than 100 branches is read up to 300 (one extra request per page of 100); when
+  GitHub is too slow for the whole details request, each repository is asked on its own, so one slow repository no
+  longer fails the poll; and each widget gets its own sections and errors from the agent (`/api/work/tracks?widget=`),
+  so one widget's typo no longer shows on another.
 - Home Assistant dashboard: an open dashboard no longer loads again every few minutes, nor when the phone turns upright
   or back. With a `.local` address the agent asked Windows for any address of the name, which often answered with its
   IPv6 addresses alone; the IPv4 address to try then came and went, and each change built the panel's pages again. The

@@ -114,8 +114,11 @@ public sealed class WorkTracksMonitor : BackgroundService
         catch (Exception ex) when (ex is InvalidOperationException or System.Text.Json.JsonException)
         { Fail(now, configErrors, ex.Message, IsRateLimit(ex.Message)); return; }
 
-        var picks = WorkTracksQuery.Choose(found.Repos, listed, now, days, WorkTracks.OtherWanted(cfg));
         var rate = found.Rate;
+        var others = WorkTracks.OtherWanted(cfg);
+        List<string> pollNotes = [];
+        var repos = await MoreBranches(found.Repos, listed, others, now - TimeSpan.FromDays(days), pollNotes, r => rate = r ?? rate, ct);
+        var picks = WorkTracksQuery.Choose(repos, listed, now, days, others);
         List<WorkTracksRepoState>? states = null;
         string? prError = null;
         if (!picks.Any(p => p.Branches.Count > 0)) states = WorkTracksQuery.ParseDetails(null, picks).Repos;
@@ -124,6 +127,24 @@ public sealed class WorkTracksMonitor : BackgroundService
         {
             var (q2, v2) = WorkTracksQuery.BuildDetails(picks, _features);
             var a2 = await Ask(q2, v2, ct);
+            // GitHub's own time limit (about 10 s) answers with JSON ("data": null, "… the result of a timeout"): a timeout too
+            var slow = a2.Body is null ? IsTimeout(a2.Failure) : false;
+            if (a2.Body is not null && !slow)
+            {
+                try { WorkTracksQuery.ParseDetails(a2.Body, []); }
+                catch (Exception ex) when (ex is InvalidOperationException or System.Text.Json.JsonException)
+                { slow = WorkTracksQuery.MissingField(ex.Message) is null && IsTimeout(ex.Message); }
+            }
+            if (slow && picks.Count(p => p.Branches.Count > 0) > 1)
+            {
+                // one big request too slow for gh's 30 seconds: each repository on its own, so a slow one costs only itself
+                pollNotes.Add("GitHub was slow: the branches were read one repository at a time");
+                var each = await DetailsPerRepo(picks, r => rate = r ?? rate, ct);
+                // nothing came back (or GitHub's limit was hit): a failed poll, keeping the last list and backing off
+                if (each.Failure is not null) { Fail(now, configErrors, each.Failure, each.RateLimited); return; }
+                (states, prError) = (each.States, each.PrError);
+                break;
+            }
             if (a2.Body is null) { Fail(now, configErrors, a2.Failure, a2.RateLimited); return; }
             try
             {
@@ -156,7 +177,7 @@ public sealed class WorkTracksMonitor : BackgroundService
         if (states is null) { Fail(now, configErrors, "GitHub request failed", false); return; }
         _failures = 0;
         // a pull request GitHub would not give (most often a token without pull request access): the branches stay, said once
-        List<string> notes = [.. _featureNotes];
+        List<string> notes = [.. _featureNotes, .. pollNotes];
         if (prError is not null) notes.Add("Pull requests: GitHub answered " + WorkTracks.Cut(prError, 160));
         _snap = new(states, configErrors, notes, now.ToUnixTimeMilliseconds(), null, rate, found.Viewer, days);
         _nextPoll = NextAfterSuccess(now, rate);
@@ -182,6 +203,100 @@ public sealed class WorkTracksMonitor : BackgroundService
         _push.Emit("notify", JsonSerializer.SerializeToElement(new { title, text, level = "warn", wake, seconds = 12 }));
         _log.LogInformation("work tracks: {Count} track(s) need you", alerts.Count);
     }
+
+    /// <summary>
+    /// The further pages of branches of the repositories with more than 100 that a widget may show (listed ones, others
+    /// only while a widget shows Other and not archived): one request per page for all of them, up to
+    /// <see cref="WorkTracksQuery.MaxBranchPages"/> pages in all. A failed page keeps what was read and says so; it never
+    /// fails the poll.
+    /// </summary>
+    private async Task<List<WorkTracksQuery.RepoInfo>> MoreBranches(List<WorkTracksQuery.RepoInfo> repos, List<string> listed, bool others,
+        DateTimeOffset since, List<string> notes, Action<WorkTracksRate?> onRate, CancellationToken ct)
+    {
+        var isListed = new HashSet<string>(listed, StringComparer.OrdinalIgnoreCase);
+        var all = new List<WorkTracksQuery.RepoInfo>(repos);
+        var noted = false;
+        for (var page = 1; page < WorkTracksQuery.MaxBranchPages; page++)
+        {
+            // an unlisted repository only when it can be shown (Choose's rule): an old one is never paged every poll
+            var more = all.Select((r, i) => (r, i)).Where(x => x.r.Cursor is not null && x.r.Error is null
+                && (isListed.Contains(x.r.Repo) || (others && !x.r.Archived && WorkTracksQuery.Active(x.r, since)))).ToList();
+            if (more.Count == 0) break;
+            var (q, v) = WorkTracksQuery.BuildMoreRefs(more.Select(x => x.r).ToList());
+            var a = await Ask(q, v, ct);
+            string? error;
+            List<WorkTracksQuery.RepoInfo> next;
+            if (a.Body is null) { error = a.Failure; next = more.Select(x => x.r with { Cursor = null }).ToList(); }
+            else
+            {
+                try { (next, var rate, error) = WorkTracksQuery.ParseMoreRefs(a.Body, more.Select(x => x.r).ToList()); onRate(rate); }
+                catch (Exception ex) when (ex is InvalidOperationException or System.Text.Json.JsonException)
+                { error = ex.Message; next = more.Select(x => x.r with { Cursor = null }).ToList(); }
+            }
+            for (var k = 0; k < more.Count; k++) all[more[k].i] = next[k];
+            // a repository GitHub did not answer has lost its cursor; the others go on to their next page
+            if (error is not null && !noted) { notes.Add("More than 100 branches: " + WorkTracks.Cut(error, 160)); noted = true; }
+        }
+        return all;
+    }
+
+    private sealed record PerRepo(List<WorkTracksRepoState> States, string? PrError, string? Failure, bool RateLimited);
+
+    /// <summary>
+    /// The details of each picked repository in a request of its own, after the request for all of them timed out. After
+    /// two more timeouts the rest are not asked: they show "GitHub timed out", and the poll succeeds with what was read.
+    /// Failure (the poll fails, keeping the last list): no repository answered, or GitHub's rate limit was hit (no more
+    /// requests then, and the next poll waits for the reset).
+    /// </summary>
+    private async Task<PerRepo> DetailsPerRepo(List<WorkTracksQuery.Pick> picks, Action<WorkTracksRate?> onRate, CancellationToken ct)
+    {
+        var states = new List<WorkTracksRepoState>();
+        string? prError = null, firstFailure = null;
+        var timeouts = 0;
+        var answered = 0;
+        foreach (var pick in picks)
+        {
+            WorkTracksRepoState Empty(string? error) => WorkTracksQuery.ParseDetails(null, [pick]).Repos[0] is var s && error is not null
+                ? s with { Error = s.Error ?? error } : s;
+            if (pick.Branches.Count == 0) { states.Add(Empty(null)); continue; }
+            if (timeouts >= 2) { states.Add(Empty("GitHub timed out")); continue; }
+            var (q, v) = WorkTracksQuery.BuildDetails([pick], _features);
+            var a = await Ask(q, v, ct);
+            if (a.Body is null)
+            {
+                firstFailure ??= a.Failure ?? "GitHub request failed";
+                if (a.RateLimited || IsRateLimit(a.Failure)) return new(states, prError, a.Failure ?? "GitHub rate limit", true);
+                if (IsTimeout(a.Failure)) timeouts++;
+                states.Add(Empty(a.Failure ?? "GitHub request failed"));
+                continue;
+            }
+            try
+            {
+                var (parsed, rate, pe) = WorkTracksQuery.ParseDetails(a.Body, [pick]);
+                states.Add(parsed[0]);
+                onRate(rate);
+                prError ??= pe;
+                answered++;
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or System.Text.Json.JsonException)
+            {
+                firstFailure ??= ex.Message;
+                if (IsRateLimit(ex.Message)) return new(states, prError, ex.Message, true);
+                if (IsTimeout(ex.Message)) timeouts++;
+                states.Add(Empty(ex.Message));
+            }
+        }
+        return new(states, prError, answered == 0 ? firstFailure ?? "GitHub timed out" : null, false);
+    }
+
+    /// <summary>
+    /// A request too slow: gh's own 30 seconds (ToolProcess's TimeoutException, "gh timed out"), or GitHub's limit, which
+    /// answers "… This may be the result of a timeout …", "We couldn't respond to your request in time", or a 502 / 504.
+    /// </summary>
+    internal static bool IsTimeout(string? failure) => failure is not null && (failure.Contains("timed out", StringComparison.OrdinalIgnoreCase)
+        || failure.Contains("result of a timeout", StringComparison.OrdinalIgnoreCase)
+        || failure.Contains("respond to your request in time", StringComparison.OrdinalIgnoreCase)
+        || failure.Contains("HTTP 502", StringComparison.Ordinal) || failure.Contains("HTTP 504", StringComparison.Ordinal));
 
     private void Fail(DateTimeOffset now, List<string> configErrors, string? failure, bool rateLimited)
     {
@@ -218,19 +333,28 @@ public sealed class WorkTracksMonitor : BackgroundService
     /// What /api/work/tracks sends: nothing but enabled = false without a widget; otherwise the last snapshot, without
     /// the repositories in no section unless a widget shows "Other", and without the HANDOFF.md lines unless a widget shows
     /// them. Each widget groups the repositories into its own sections and cuts to its own window. Never calls GitHub.
+    /// With <paramref name="widgetKey"/> ("pageId/widgetId", one this phone shows): that widget's own sections and errors
+    /// as the agent reads them ("widget"), and only its errors as configErrors.
     /// </summary>
-    public object ForPhone(AgentConfig cfg)
+    public object ForPhone(AgentConfig cfg, string? deviceId = null, string? widgetKey = null)
     {
         var now = _time.GetUtcNow().ToUnixTimeMilliseconds();
         if (!WorkTracks.WidgetWanted(cfg)) return new { enabled = false, now, snapshot = (WorkTracksSnapshot?)null };
         var (_, listed, errors) = WorkTracks.Sections(cfg);
-        if (_snap is not { } s) return new { enabled = true, now, snapshot = (WorkTracksSnapshot?)null, configErrors = errors };
+        object? widget = null;
+        if (PanelWidgets.Find(cfg, deviceId, widgetKey, WorkTracks.WidgetType) is { } w)
+        {
+            var (sections, own) = WorkTracks.WidgetSections(cfg, w);
+            widget = new { sections, errors = own };
+            errors = own;
+        }
+        if (_snap is not { } s) return new { enabled = true, now, snapshot = (WorkTracksSnapshot?)null, configErrors = errors, widget };
         var isListed = new HashSet<string>(listed, StringComparer.OrdinalIgnoreCase);
         var other = WorkTracks.OtherWanted(cfg);
         var handoff = WorkTracks.HandoffWanted(cfg);
         var shown = s.Repos.Where(r => other || isListed.Contains(r.Repo))
             .Select(r => handoff ? r : r with { Branches = r.Branches.Select(b => b with { Handoff = null }).ToList() }).ToList();
-        return new { enabled = true, now, snapshot = s with { Repos = shown, ConfigErrors = errors }, configErrors = errors };
+        return new { enabled = true, now, snapshot = s with { Repos = shown, ConfigErrors = errors }, configErrors = errors, widget };
     }
 
     private static async Task<GhAnswer> RunGh(IReadOnlyList<string> args, CancellationToken ct)

@@ -18,6 +18,8 @@ public static class WorkTracksQuery
 {
     internal const int DiscoverRepos = 30;
     internal const int BranchesListed = 100;
+    /// <summary>A repository with more branches is read in further pages of 100 (one request per page), this many in all.</summary>
+    internal const int MaxBranchPages = 3;
     internal const int MaxBranchesPerRepo = 50;
     internal const int MaxBranches = 150;
     internal const int HistoryDepth = 10;
@@ -34,9 +36,12 @@ public static class WorkTracksQuery
     private static readonly HashSet<string> Reviews = new(StringComparer.Ordinal) { "APPROVED", "CHANGES_REQUESTED", "REVIEW_REQUIRED" };
     private static readonly HashSet<string> CiStates = new(StringComparer.Ordinal) { "SUCCESS", "FAILURE", "ERROR", "PENDING", "EXPECTED" };
 
-    /// <summary>A repository as discovery saw it; Branches: (name, tip commit date) of every listed branch.</summary>
+    /// <summary>
+    /// A repository as discovery saw it; Branches: (name, tip commit date) of every listed branch. More: GitHub has
+    /// branches beyond those; Cursor: where the next page of them starts (null once no further page will be asked).
+    /// </summary>
     public sealed record RepoInfo(string Repo, string? Main, DateTimeOffset? PushedAt, bool Archived,
-        IReadOnlyList<(string Name, DateTimeOffset At)> Branches, bool More, string? Error);
+        IReadOnlyList<(string Name, DateTimeOffset At)> Branches, bool More, string? Error, string? Cursor = null);
 
     public sealed record Discovery(string? Viewer, List<RepoInfo> Repos, WorkTracksRate? Rate);
 
@@ -45,7 +50,7 @@ public static class WorkTracksQuery
 
     private const string RefsFields = """
         nameWithOwner pushedAt isArchived defaultBranchRef { name }
-              refs(refPrefix:"refs/heads/", first:100) { totalCount nodes { name target { ... on Commit { committedDate } } } }
+              refs(refPrefix:"refs/heads/", first:100) { totalCount pageInfo { hasNextPage endCursor } nodes { name target { ... on Commit { committedDate } } } }
         """;
 
     // ---------------------------------------------------------------- 1. discovery
@@ -99,16 +104,79 @@ public static class WorkTracksQuery
         var main = n.TryGetProperty("defaultBranchRef", out var d) && d.ValueKind == JsonValueKind.Object ? Str(d, "name") : null;
         DateTimeOffset? pushed = DateTimeOffset.TryParse(Str(n, "pushedAt"), out var p) ? p : null;
         var branches = new List<(string, DateTimeOffset)>();
-        var more = false;
-        if (n.TryGetProperty("refs", out var refs) && refs.ValueKind == JsonValueKind.Object
-            && refs.TryGetProperty("nodes", out var rn) && rn.ValueKind == JsonValueKind.Array)
+        var (more, cursor) = ReadRefs(n, branches, 0);
+        return new(name, main, pushed, n.TryGetProperty("isArchived", out var a) && a.ValueKind == JsonValueKind.True, branches, more, null, cursor);
+    }
+
+    /// <summary>
+    /// Adds a refs page's branches; More: GitHub has more; Cursor: the next page's start, null when there is none (or no
+    /// cursor came back). <paramref name="before"/>: the branches read in earlier pages, for the totalCount check.
+    /// </summary>
+    private static (bool More, string? Cursor) ReadRefs(JsonElement repo, List<(string, DateTimeOffset)> branches, int before)
+    {
+        if (!repo.TryGetProperty("refs", out var refs) || refs.ValueKind != JsonValueKind.Object
+            || !refs.TryGetProperty("nodes", out var rn) || rn.ValueKind != JsonValueKind.Array)
+            return (false, null);
+        foreach (var b in rn.EnumerateArray())
+            if (Str(b, "name") is { } bn && b.TryGetProperty("target", out var t) && DateTimeOffset.TryParse(Str(t, "committedDate"), out var at))
+                branches.Add((bn, at));
+        // GitHub's pageInfo decides; the count only when it is missing (an older answer)
+        if (refs.TryGetProperty("pageInfo", out var pi) && pi.ValueKind == JsonValueKind.Object
+            && pi.TryGetProperty("hasNextPage", out var h) && h.ValueKind is JsonValueKind.True or JsonValueKind.False)
+            return h.ValueKind == JsonValueKind.True ? (true, Str(pi, "endCursor")) : (false, null);
+        return (Int(refs, "totalCount") is { } total && total > before + rn.GetArrayLength(), null);
+    }
+
+    // ---------------------------------------------------------------- 1b. more branches
+
+    /// <summary>The next page of branches of each repository (each with its Cursor), the cursor as a variable too.</summary>
+    public static (string Query, List<KeyValuePair<string, string>> Variables) BuildMoreRefs(IReadOnlyList<RepoInfo> repos)
+    {
+        var vars = new List<KeyValuePair<string, string>>();
+        var decl = new List<string>();
+        var body = new StringBuilder();
+        for (var i = 0; i < repos.Count; i++)
         {
-            foreach (var b in rn.EnumerateArray())
-                if (Str(b, "name") is { } bn && b.TryGetProperty("target", out var t) && DateTimeOffset.TryParse(Str(t, "committedDate"), out var at))
-                    branches.Add((bn, at));
-            more = Int(refs, "totalCount") is { } total && total > rn.GetArrayLength();
+            var (owner, name) = Split(repos[i].Repo);
+            vars.Add(new($"o{i}", owner));
+            vars.Add(new($"n{i}", name));
+            vars.Add(new($"c{i}", repos[i].Cursor ?? ""));
+            decl.Add($"$o{i}:String!");
+            decl.Add($"$n{i}:String!");
+            decl.Add($"$c{i}:String!");
+            body.Append($"  m{i}: repository(owner:$o{i}, name:$n{i}) {{ refs(refPrefix:\"refs/heads/\", first:{BranchesListed}, after:$c{i}) {{ totalCount pageInfo {{ hasNextPage endCursor }} nodes {{ name target {{ ... on Commit {{ committedDate }} }} }} }} }}\n");
         }
-        return new(name, main, pushed, n.TryGetProperty("isArchived", out var a) && a.ValueKind == JsonValueKind.True, branches, more, null);
+        return ($"query({string.Join(", ", decl)}) {{\n  rateLimit {{ limit cost remaining resetAt }}\n{body}}}", vars);
+    }
+
+    /// <summary>
+    /// The repositories with their next page added. One GitHub did not answer keeps what it had, still More, and no
+    /// cursor (it is not asked again in this poll); Error: GitHub's first message about one, null without.
+    /// </summary>
+    public static (List<RepoInfo> Repos, WorkTracksRate? Rate, string? Error) ParseMoreRefs(string json, IReadOnlyList<RepoInfo> repos)
+    {
+        using var doc = JsonDocument.Parse(json);
+        var (data, errorsByAlias, _) = Read(doc.RootElement);
+        var outList = new List<RepoInfo>(repos.Count);
+        string? error = null;
+        for (var i = 0; i < repos.Count; i++)
+        {
+            var r = repos[i];
+            // a page only when its refs came back: refs is nullable, and a failure there leaves "mN": { "refs": null }
+            if (data.TryGetProperty("m" + i, out var m) && m.ValueKind == JsonValueKind.Object
+                && m.TryGetProperty("refs", out var refs) && refs.ValueKind == JsonValueKind.Object)
+            {
+                var branches = new List<(string, DateTimeOffset)>(r.Branches);
+                var (more, cursor) = ReadRefs(m, branches, r.Branches.Count);
+                outList.Add(r with { Branches = branches, More = more, Cursor = cursor });
+            }
+            else
+            {
+                error ??= errorsByAlias.GetValueOrDefault("m" + i) ?? "GitHub did not return the next page of branches";
+                outList.Add(r with { Cursor = null });
+            }
+        }
+        return (outList, Rate(data), error);
     }
 
     /// <summary>
@@ -118,6 +186,13 @@ public static class WorkTracksQuery
     /// <see cref="MaxBranches"/> in all. Listed repositories take the budget first, so busy unlisted ones cannot crowd
     /// a section's branches out.
     /// </summary>
+    /// <summary>
+    /// An unlisted repository can be shown: pushed in the window or with a branch commit in it (a branch commit is never
+    /// newer than the repository's last push, so further pages cannot make an older one active).
+    /// </summary>
+    internal static bool Active(RepoInfo r, DateTimeOffset since) =>
+        (r.PushedAt is { } p && p >= since) || r.Branches.Any(b => b.At >= since && b.Name != r.Main);
+
     public static List<Pick> Choose(IEnumerable<RepoInfo> repos, IReadOnlyCollection<string> listed, DateTimeOffset now, int days, bool others = true)
     {
         var since = now - TimeSpan.FromDays(days);
@@ -127,7 +202,7 @@ public static class WorkTracksQuery
         foreach (var r in repos.OrderByDescending(r => isListed.Contains(r.Repo)).ThenByDescending(r => r.PushedAt ?? DateTimeOffset.MinValue))
         {
             var recent = r.Branches.Where(b => b.At >= since && b.Name != r.Main).OrderByDescending(b => b.At).Select(b => b.Name).ToList();
-            var active = (r.PushedAt is { } p && p >= since) || recent.Count > 0;
+            var active = Active(r, since);
             if (!isListed.Contains(r.Repo) && (!others || r.Archived || !active || r.Error is not null)) continue;
             var take = Math.Min(Math.Min(recent.Count, MaxBranchesPerRepo), budget);
             budget -= take;
@@ -212,7 +287,8 @@ public static class WorkTracksQuery
                     else error ??= errorsByAlias.GetValueOrDefault("d" + i) ?? "GitHub did not return this repository's branches";
                 }
                 branches.Sort((a, b) => b.LastCommitAt.CompareTo(a.LastCommitAt));
-                states.Add(new(p.Repo.Repo, p.Repo.Main, p.Repo.PushedAt?.ToUnixTimeMilliseconds(), branches, p.Hidden, p.Repo.More, error));
+                states.Add(new(p.Repo.Repo, p.Repo.Main, p.Repo.PushedAt?.ToUnixTimeMilliseconds(), branches, p.Hidden, p.Repo.More, error,
+                    p.Repo.Branches.Count));
             }
             return (states, doc is null ? null : Rate(data), prError);
         }

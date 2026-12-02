@@ -125,7 +125,10 @@ Every 3 minutes, only while an enabled page has the widget, two GraphQL requests
 
 1. **Discovery**: the 30 repositories of the signed-in account (its own and its organisations') with the newest pushes,
    plus every repository a section lists (also other owners'); for each its default branch, last push, and the name and
-   commit date of up to 100 branches. This finds every recent branch whatever order GitHub lists them in.
+   commit date of up to 100 branches. This finds every recent branch whatever order GitHub lists them in. A repository
+   with more than 100 branches is read further, 100 at a time, in one extra request per page for all such repositories,
+   up to 300 branches (the listed ones always; the others only while a widget shows Other and when pushed in the window,
+   since an older one cannot be shown anyway).
 2. **Details**, only for the branches with commits in the window (other than the default branch): ahead / behind,
    recent commit subjects and dates, the latest commit's message (for the session link), `HANDOFF.md` with its status
    line, the latest pull request (number, state, draft, review) and the latest commit's overall CI state. The newest 50 branches per repository and 150 in
@@ -136,6 +139,13 @@ Every 3 minutes, only while an enabled page has the widget, two GraphQL requests
 - GitHub's rate limit comes back with every answer: when fewer than a tenth of the hourly points are left, the next
   poll waits for the reset. Failed polls back off from 3 minutes to an hour and keep the last list on the phone.
 - The panel's Refresh (and `/api/refresh`) polls at once, at most every 30 seconds.
+- `gh` gets 30 seconds per request (GitHub itself stops a request after about 10, answering "… the result of a
+  timeout" or 502/504; both count as running out of time). When the details request runs out of time, each repository is asked again on its
+  own, so a slow one costs only itself: it shows its error, and after two more timeouts the remaining repositories show
+  "GitHub timed out" for this poll (the widget says it was slow, under **!**). If none of them answers, or GitHub's rate
+  limit is hit on the way, the poll fails as a whole instead. A timeout of the discovery request also fails the whole
+  poll. A failed poll keeps the last list, and the next one waits 3, 6, 12 … minutes, at most an hour (until the rate
+  limit's reset, when that is later).
 - If GitHub's API lacks a field the details request uses (`Commit.file` for HANDOFF.md and the status line,
   `Ref.compare` for ahead/behind, `Ref.associatedPullRequests` / `Commit.statusCheckRollup` for pull requests and CI,
   or one of their arguments), the agent asks again without it and the widget says which part is off (the **!** at
@@ -144,7 +154,9 @@ Every 3 minutes, only while an enabled page has the widget, two GraphQL requests
 ## What reaches the phone
 
 `GET /api/work/tracks` (the paired phone over USB or Wi-Fi, like the rest of `/api/work`) returns the agent's last
-snapshot; a phone request never calls GitHub. Repositories in no section are sent only while a widget shows Other; the
+snapshot; a phone request never calls GitHub. The widget adds `?widget=<page id>/<widget id>`: the answer then also
+carries that widget's sections as the agent reads them, and only that widget's errors (the settings page's live
+preview, or an agent without this, falls back to the phone's own reading of the lines). Repositories in no section are sent only while a widget shows Other; the
 HANDOFF.md lines only while a widget shows them. Everything is drawn as plain text.
 
 ## Limits
@@ -152,7 +164,9 @@ HANDOFF.md lines only while a widget shows them. Everything is drawn as plain te
 - "Last commit", not "last push", per branch: GitHub keeps no push time on a branch. A re-push of old commits looks as
   old as the commits.
 - A push straight to the default branch shows as the repository's "pushed … ago", not as a branch row.
-- A repository with more than 100 branches says so: a recent branch beyond the first 100 may be missing.
+- A repository with more than 300 branches says so ("only the first 300 branches were checked"): a recent branch beyond
+  them may be missing. A page that fails keeps the branches read so far, the **!** list says so, and the count shown is
+  the number actually read.
 - Archived repositories are left out unless a section lists them.
 - A blocked branch with no commit in the window is not shown: the window is chosen by commit date, before the status
   can be read. A session that pushes its status line keeps its branch in the window.

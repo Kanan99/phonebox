@@ -107,11 +107,14 @@ const shortAge = (ms) => (ms < 3_600_000 ? Math.max(1, Math.round(ms / 60_000)) 
 
 W.worktracks = {
   needs: ['tick'],
-  create(box, { o }) {
+  create(box, { o, page, w }) {
     addStyle();
     // set here, not when the module loads: main.js imports this module before its own WIDGET_ICONS exists
     if (WIDGET_ICONS && !WIDGET_ICONS.worktracks) WIDGET_ICONS.worktracks = '🧵';
-    const { sections } = parseSections(o.sections);
+    // the phone's own reading of the lines: the preview, and an agent without ?widget= (or before its first answer)
+    const ownSections = parseSections(o.sections).sections;
+    // not in the settings preview: there the lines being edited are not saved yet, so the agent's reading would be stale
+    const path = '/work/tracks' + (!PREVIEW && page && w ? '?widget=' + encodeURIComponent(`${page.id}/${w.id}`) : '');
     const days = Math.min(90, Math.max(1, +o.days || 30));
     const dimMs = Math.max(1, +o.dimHours || 24) * 3_600_000;
     const showOther = o.other !== false;
@@ -120,7 +123,7 @@ W.worktracks = {
     const layout = ['board', 'summary'].includes(o.layout) ? o.layout : 'auto';
     let data = null, failed = false, fetchedAt = 0, lastKey = '';
     let dialog = null; // { backdrop, dismiss, refresh } of the open details panel
-    const load = () => api('/work/tracks', 'GET', 5000).then((r) => { data = r; failed = false; fetchedAt = Date.now(); }, () => { failed = true; return false; });
+    const load = () => api(path, 'GET', 5000).then((r) => { data = r; failed = false; fetchedAt = Date.now(); }, () => { failed = true; return false; });
     // the agent's clock: its "now" when it answered plus the time since (the phone's own clock may be off)
     const agentNow = () => (data ? data.now + (Date.now() - fetchedAt) : Date.now());
 
@@ -128,6 +131,12 @@ W.worktracks = {
     const model = () => {
       if (!data || !data.enabled || !data.snapshot) return null;
       const s = data.snapshot, now = agentNow(), since = now - days * DAY;
+      // the agent's reading of this widget's lines (the same rules as the list it polls), else the phone's own
+      // (its names cut at 24 characters: the phone's own full names are kept, line for line, when both read the same lines)
+      const agentSections = data.widget && Array.isArray(data.widget.sections) ? data.widget.sections.filter((x) => x && typeof x.name === 'string'
+        && Array.isArray(x.repos)).map((x) => ({ name: x.name, repos: x.repos.filter((r) => typeof r === 'string' && REPO.test(r)) })) : null;
+      const sections = !agentSections ? ownSections : agentSections.map((x, i) =>
+        (agentSections.length === ownSections.length ? { name: ownSections[i].name, repos: x.repos } : x));
       const byName = new Map((s.repos || []).map((r) => [r.repo.toLowerCase(), r]));
       const short = (full) => (s.viewer && full.toLowerCase().startsWith(s.viewer.toLowerCase() + '/') ? full.slice(full.indexOf('/') + 1) : full);
       const track = (r, b) => {
@@ -146,7 +155,7 @@ W.worktracks = {
       const errors = [...(data.configErrors || [])];
       const notes = (r) => {
         if (r.error) errors.push(short(r.repo) + ': ' + r.error);
-        if (r.more) errors.push(short(r.repo) + ': ' + tp('only the first 100 branches were checked'));
+        if (r.more) errors.push(short(r.repo) + ': ' + tpv('only the first {n} branches were checked', { n: r.checked > 0 ? r.checked : 100 }));
       };
       // one column per section, then Other; keyed by position, so two sections with one name stay apart
       const column = (id, name, repos, other) => {

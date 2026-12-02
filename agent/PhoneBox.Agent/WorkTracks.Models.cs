@@ -39,11 +39,11 @@ public sealed record TrackPr(string Repo, int Number, string State, bool Draft, 
 
 /// <summary>
 /// One repository: its default branch, last push, and its branches in the window (newest first). Hidden: branches in the
-/// window left out by the per-repository cap. More: GitHub listed only the first 100 branches, so a recent one may be
-/// missing. Error: why GitHub could not return it (renamed, no access).
+/// window left out by the per-repository cap. More: GitHub has more branches than were read (Checked: how many were, up
+/// to 300), so a recent one may be missing. Error: why GitHub could not return it (renamed, no access).
 /// </summary>
 public sealed record WorkTracksRepoState(string Repo, string? Main, long? PushedAt, IReadOnlyList<WorkTrack> Branches,
-    int Hidden, bool More, string? Error);
+    int Hidden, bool More, string? Error, int Checked = 0);
 
 public sealed record WorkTracksRate(int Limit, int Remaining, int Cost, long ResetAt);
 
@@ -114,13 +114,15 @@ public static partial class WorkTracks
     }
 
     /// <summary>The section lines of the enabled Work tracks widgets (a "lines" option, or one text with a line per section).</summary>
-    internal static IEnumerable<string> RawLines(AgentConfig cfg) =>
-        Widgets(cfg).SelectMany(w => w.Opt("sections") switch
-        {
-            { ValueKind: JsonValueKind.Array } a => a.EnumerateArray().Where(e => e.ValueKind == JsonValueKind.String).Select(e => e.GetString() ?? ""),
-            { ValueKind: JsonValueKind.String } s => (s.GetString() ?? "").Split('\n'),
-            _ => [],
-        });
+    internal static IEnumerable<string> RawLines(AgentConfig cfg) => Widgets(cfg).SelectMany(RawLines);
+
+    /// <summary>One widget's section lines.</summary>
+    internal static IEnumerable<string> RawLines(WidgetConfig w) => w.Opt("sections") switch
+    {
+        { ValueKind: JsonValueKind.Array } a => a.EnumerateArray().Where(e => e.ValueKind == JsonValueKind.String).Select(e => e.GetString() ?? ""),
+        { ValueKind: JsonValueKind.String } s => (s.GetString() ?? "").Split('\n'),
+        _ => [],
+    };
 
     private static IEnumerable<WidgetConfig> Widgets(AgentConfig cfg) => cfg.Widgets(enabledPagesOnly: true).Where(w => w.Type == WidgetType);
 
@@ -128,13 +130,28 @@ public static partial class WorkTracks
     /// The sections of every enabled widget, and the repositories they list (each once, at most <see cref="MaxListed"/>).
     /// A repository in two sections stays in the first and is reported. Errors are shown on the widget, never dropped.
     /// </summary>
-    internal static (List<WorkTracksSection> Sections, List<string> Listed, List<string> Errors) Sections(AgentConfig cfg)
+    internal static (List<WorkTracksSection> Sections, List<string> Listed, List<string> Errors) Sections(AgentConfig cfg) => Sections(RawLines(cfg));
+
+    /// <summary>
+    /// One widget's own sections, read by the same rules as all of them together, and its own errors: also a repository it
+    /// lists that is not polled because the widgets together list more than <see cref="MaxListed"/>.
+    /// </summary>
+    internal static (List<WorkTracksSection> Sections, List<string> Errors) WidgetSections(AgentConfig cfg, WidgetConfig w)
+    {
+        var (sections, _, errors) = Sections(RawLines(w));
+        var polled = new HashSet<string>(Sections(cfg).Listed, StringComparer.OrdinalIgnoreCase);
+        foreach (var r in sections.SelectMany(s => s.Repos).Where(r => !polled.Contains(r)))
+            errors.Add($"{r}: not polled, only {MaxListed} listed repositories are");
+        return (sections, errors);
+    }
+
+    private static (List<WorkTracksSection> Sections, List<string> Listed, List<string> Errors) Sections(IEnumerable<string> lines)
     {
         var sections = new List<WorkTracksSection>();
         var errors = new List<string>();
         var owner = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var listed = new List<string>();
-        foreach (var parsed in RawLines(cfg).Select(ParseSectionLine).OfType<(WorkTracksSection? Section, string? Error)>())
+        foreach (var parsed in lines.Select(ParseSectionLine).OfType<(WorkTracksSection? Section, string? Error)>())
         {
             if (parsed.Error is { } e) errors.Add(e);
             if (parsed.Section is not { } s) continue;
