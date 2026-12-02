@@ -29,6 +29,8 @@
   so one widget's typo no longer shows on another.
 - Work tracks: **Task id prefixes** sets which ids become task chips (`RL,DEP,D,X` by default, each 1 to 6 capital
   letters), per widget; a prefix that is not one is listed under **!**.
+- Work tracks: **Also find repositories you collaborate on** adds other people's repositories you were added to, so
+  their active branches show under Other without listing them (40 repositories are then looked at instead of 30).
 - Home Assistant dashboard: an open dashboard no longer loads again every few minutes, nor when the phone turns upright
   or back. With a `.local` address the agent asked Windows for any address of the name, which often answered with its
   IPv6 addresses alone; the IPv4 address to try then came and went, and each change built the panel's pages again. The

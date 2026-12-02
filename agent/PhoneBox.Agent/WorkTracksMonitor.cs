@@ -80,7 +80,7 @@ public sealed class WorkTracksMonitor : BackgroundService
     // the task prefixes too: the ids are found by the agent, so new prefixes need a new poll
     private static string Key(AgentConfig cfg) =>
         WorkTracks.Days(cfg) + "|" + string.Join(",", WorkTracks.Sections(cfg).Listed.Select(r => r.ToLowerInvariant()))
-        + "|" + string.Join(",", WorkTracks.TaskPrefixes(cfg));
+        + "|" + string.Join(",", WorkTracks.TaskPrefixes(cfg)) + "|" + WorkTracks.CollaboratorsWanted(cfg);
 
     private sealed record Asked(string? Body, string? Failure, bool RateLimited);
 
@@ -110,7 +110,7 @@ public sealed class WorkTracksMonitor : BackgroundService
         _lastPoll = now;
         _polledKey = Key(cfg);
 
-        var (q1, v1) = WorkTracksQuery.BuildDiscovery(listed);
+        var (q1, v1) = WorkTracksQuery.BuildDiscovery(listed, WorkTracks.CollaboratorsWanted(cfg));
         var a1 = await Ask(q1, v1, ct);
         if (a1.Body is null) { Fail(now, configErrors, a1.Failure, a1.RateLimited); return; }
         WorkTracksQuery.Discovery found;

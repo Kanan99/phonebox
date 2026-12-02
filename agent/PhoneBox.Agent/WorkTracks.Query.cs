@@ -17,6 +17,8 @@ namespace PhoneBox.Agent;
 public static class WorkTracksQuery
 {
     internal const int DiscoverRepos = 30;
+    /// <summary>With collaborator repositories as well: more, so they do not crowd the account's own out.</summary>
+    internal const int DiscoverReposWithCollaborators = 40;
     internal const int BranchesListed = 100;
     /// <summary>A repository with more branches is read in further pages of 100 (one request per page), this many in all.</summary>
     internal const int MaxBranchPages = 3;
@@ -55,12 +57,15 @@ public static class WorkTracksQuery
 
     // ---------------------------------------------------------------- 1. discovery
 
-    public static (string Query, List<KeyValuePair<string, string>> Variables) BuildDiscovery(IReadOnlyList<string> listed)
+    /// <param name="collaborators">Also the repositories the account collaborates on (others' repositories it was added to).</param>
+    public static (string Query, List<KeyValuePair<string, string>> Variables) BuildDiscovery(IReadOnlyList<string> listed, bool collaborators = false)
     {
         var vars = new List<KeyValuePair<string, string>>();
         var decl = new List<string>();
         var body = new StringBuilder();
-        body.Append($"  viewer {{ login\n    repositories(first:{DiscoverRepos}, ownerAffiliations:[OWNER, ORGANIZATION_MEMBER], orderBy:{{field:PUSHED_AT, direction:DESC}}) {{\n");
+        var (first, affiliations) = collaborators
+            ? (DiscoverReposWithCollaborators, "OWNER, ORGANIZATION_MEMBER, COLLABORATOR") : (DiscoverRepos, "OWNER, ORGANIZATION_MEMBER");
+        body.Append($"  viewer {{ login\n    repositories(first:{first}, ownerAffiliations:[{affiliations}], orderBy:{{field:PUSHED_AT, direction:DESC}}) {{\n");
         body.Append($"      nodes {{ {RefsFields} }} }} }}\n");
         for (var i = 0; i < listed.Count; i++)
         {

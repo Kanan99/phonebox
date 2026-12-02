@@ -981,6 +981,62 @@ public sealed class WorkTracksTests : IDisposable
         Assert.Contains("Task prefixes: not 1 to 6 capital letters: rl", WorkTracks.WidgetSections(cfg, w).Errors);
     }
 
+    // ---------------------------------------------------------------- WT-7: collaborators
+
+    [Fact]
+    public void DiscoveryAddsCollaboratorRepositoriesOnlyWhenAsked()
+    {
+        var plain = WorkTracksQuery.BuildDiscovery([]).Query;
+        Assert.Contains("repositories(first:30, ownerAffiliations:[OWNER, ORGANIZATION_MEMBER], orderBy", plain);
+        Assert.DoesNotContain("COLLABORATOR", plain);
+        var wide = WorkTracksQuery.BuildDiscovery([], collaborators: true).Query;
+        Assert.Contains("repositories(first:40, ownerAffiliations:[OWNER, ORGANIZATION_MEMBER, COLLABORATOR], orderBy", wide);
+    }
+
+    [Theory]
+    [InlineData(null, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public async Task APollAsksForCollaboratorsWhenAWidgetDoes(bool? option, bool asked)
+    {
+        var queries = new List<string>();
+        var (_, monitor) = Start(["S: DevResearching/nav"], gh: Gh(queries), collaborators: option);
+        await monitor.PollAsync(CancellationToken.None);
+        Assert.Equal(asked, queries[0].Contains("COLLABORATOR"));
+    }
+
+    [Fact]
+    public void OneWidgetAskingIsEnough()
+    {
+        var json = JsonSerializer.Serialize(new
+        {
+            pages = new[]
+            {
+                new { id = "home", title = "Home", enabled = true, widgets = new object[]
+                {
+                    new { id = "a", type = "worktracks", x = 0, y = 0, w = 6, h = 6, options = new { sections = new[] { "A: o/a" } } },
+                    new { id = "b", type = "worktracks", x = 6, y = 0, w = 6, h = 6, options = new { sections = new[] { "B: o/b" }, collaborators = true } },
+                } },
+            },
+        });
+        var path = Path.Combine(_dir, Guid.NewGuid().ToString("N") + ".json");
+        File.WriteAllText(path, json);
+        Assert.True(WorkTracks.CollaboratorsWanted(new ConfigStore(path).Get()));
+    }
+
+    [Fact]
+    public async Task TurningCollaboratorsOnPollsAgain()
+    {
+        var (store, monitor) = Start(["S: DevResearching/nav"], gh: Gh([]));
+        await monitor.PollAsync(CancellationToken.None);
+        _time.Now = Now.AddSeconds(31);
+        Assert.False(monitor.Due(woke: false));
+        var json = JsonNode.Parse(File.ReadAllText(store.Path))!;
+        json["pages"]![1]!["widgets"]![0]!["options"]!["collaborators"] = true;
+        Assert.Null(store.Save(json.ToJsonString()));
+        Assert.True(monitor.Due(woke: false));
+    }
+
     // ---------------------------------------------------------------- WT-3: alerts
 
     /// <summary>A repository state for the alert tracker; a branch's last commit is its "at" (or 0).</summary>
@@ -1418,6 +1474,7 @@ public sealed class WorkTracksTests : IDisposable
         Assert.Equal("bool", options["handoff"]);
         Assert.Equal("bool", options["showClosed"]);
         Assert.Equal("text", options["taskPrefixes"]);
+        Assert.Equal("bool", options["collaborators"]);
         var prefixes = entry["options"]!.AsArray().Single(o => (string?)o!["key"] == "taskPrefixes")!;
         Assert.Equal(string.Join(",", WorkTracks.DefaultTaskPrefixes), (string?)prefixes["default"]);
     }
@@ -1427,12 +1484,13 @@ public sealed class WorkTracksTests : IDisposable
     private (ConfigStore Store, WorkTracksMonitor Monitor) Start(string[] sections, bool widget = true, bool pageEnabled = true,
         bool handoff = true, bool other = true, int? days = null,
         Func<IReadOnlyList<string>, CancellationToken, Task<WorkTracksMonitor.GhAnswer>>? gh = null,
-        bool alerts = true, bool alertNight = false, PushStore? push = null, string? taskPrefixes = null)
+        bool alerts = true, bool alertNight = false, PushStore? push = null, string? taskPrefixes = null, bool? collaborators = null)
     {
         var options = new Dictionary<string, object> { ["sections"] = sections, ["handoff"] = handoff, ["other"] = other,
             ["alerts"] = alerts, ["alertNight"] = alertNight };
         if (days is { } d) options["days"] = d;
         if (taskPrefixes is not null) options["taskPrefixes"] = taskPrefixes;
+        if (collaborators is { } col) options["collaborators"] = col;
         var json = JsonSerializer.Serialize(new
         {
             // the agent keeps one page on, so the widget's page is the second one

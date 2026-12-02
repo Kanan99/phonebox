@@ -99,7 +99,7 @@ details show **Open session**, which opens that session on the phone (in the Cla
 otherwise the browser). The agent keeps only an address of exactly that form (the last such line of the message) and
 never sends the rest of the commit message to the phone. The phone app builds the address itself from the session id,
 so the button can open nothing but a claude.ai session. It needs a PhoneBox app with the `openClaudeSession` method
-(this branch's build); with an older app, or in the settings page's live preview, the button is not shown.
+(a build newer than 0.10.4); with 0.10.4 or older, or in the settings page's live preview, the button is not shown.
 
 ## Task ids
 
@@ -131,7 +131,9 @@ request** button.
 
 Every 3 minutes, only while an enabled page has the widget, two GraphQL requests through `gh api graphql`:
 
-1. **Discovery**: the 30 repositories of the signed-in account (its own and its organisations') with the newest pushes,
+1. **Discovery**: the 30 repositories of the signed-in account (its own and its organisations') with the newest pushes
+   (with **Also find repositories you collaborate on**, 40, including other people's repositories it was added to as a
+   collaborator; one widget with it on is enough, since this request serves all widgets),
    plus every repository a section lists (also other owners'); for each its default branch, last push, and the name and
    commit date of up to 100 branches. This finds every recent branch whatever order GitHub lists them in. A repository
    with more than 100 branches is read further, 100 at a time, in one extra request per page for all such repositories,
@@ -157,7 +159,8 @@ Every 3 minutes, only while an enabled page has the widget, two GraphQL requests
 - If GitHub's API lacks a field the details request uses (`Commit.file` for HANDOFF.md and the status line,
   `Ref.compare` for ahead/behind, `Ref.associatedPullRequests` / `Commit.statusCheckRollup` for pull requests and CI,
   or one of their arguments), the agent asks again without it and the widget says which part is off (the **!** at
-  the top lists problems: repositories GitHub did not return, lists cut at 100 branches, a failed poll).
+  the top lists problems: repositories GitHub did not return, repositories whose branches were not all read ("only the first N branches
+  were checked"), a failed poll).
 
 ## What reaches the phone
 

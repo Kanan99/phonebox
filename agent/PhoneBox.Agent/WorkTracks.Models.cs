@@ -211,6 +211,12 @@ public static partial class WorkTracks
         return map;
     }
 
+    /// <summary>
+    /// An enabled widget asks for the repositories the account collaborates on too (off by default). Discovery is one
+    /// request for all widgets, so one widget asking is enough.
+    /// </summary>
+    internal static bool CollaboratorsWanted(AgentConfig cfg) => Widgets(cfg).Any(w => w.Bool("collaborators") == true);
+
     /// <summary>An enabled widget shows the active repositories that are in none of its sections (on by default).</summary>
     internal static bool OtherWanted(AgentConfig cfg) => Widgets(cfg).Any(w => w.Bool("other") != false);
 
