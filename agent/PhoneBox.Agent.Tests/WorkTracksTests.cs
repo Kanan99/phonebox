@@ -172,6 +172,36 @@ public sealed class WorkTracksTests : IDisposable
         Assert.Equal(new WorkTracksRate(5000, 4990, 2, DateTimeOffset.Parse("2026-12-01T12:40:00Z").ToUnixTimeMilliseconds()), result.Rate);
     }
 
+    [Fact]
+    public void ABranchWithoutHandoffIsNotAnError()
+    {
+        // what GitHub really answers for a branch with no HANDOFF.md (seen on Kanan99/phonebox): a null field plus an error
+        var json = Data(new JsonObject
+        {
+            ["r0"] = new JsonObject { ["refs"] = new JsonObject { ["totalCount"] = 1, ["nodes"] = new JsonArray(Ref("feat/x", Now.AddHours(-1))) } },
+        }, new JsonArray(new JsonObject
+        {
+            ["type"] = "NOT_FOUND",
+            ["path"] = new JsonArray("r0", "refs", "nodes", 0, "target", "handoff"),
+            ["message"] = "Could not resolve file for path 'HANDOFF.md'.",
+        }));
+        var repo = WorkTracksQuery.Parse(json, [SimRl], Now).Repos[0];
+        Assert.Null(repo.Error);
+        Assert.Equal("feat/x", Assert.Single(repo.Branches).Name);
+        Assert.Null(repo.Branches[0].Handoff);
+    }
+
+    [Fact]
+    public void AnErrorInsideARepositoryOtherThanHandoffIsStillShown()
+    {
+        var json = Data(new JsonObject { ["r0"] = new JsonObject { ["refs"] = null } }, new JsonArray(new JsonObject
+        {
+            ["path"] = new JsonArray("r0", "refs"),
+            ["message"] = "Something went wrong while executing your query.",
+        }));
+        Assert.Equal("Something went wrong while executing your query.", WorkTracksQuery.Parse(json, [SimRl], Now).Repos[0].Error);
+    }
+
     [Theory]
     [InlineData(2, true)]   // the cut list's last branch is 2 days old: more may be hidden
     [InlineData(20, false)] // the last one is out of the window anyway

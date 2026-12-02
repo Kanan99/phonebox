@@ -56,6 +56,11 @@ public static class WorkTracksQuery
         if (root.TryGetProperty("errors", out var errors) && errors.ValueKind == JsonValueKind.Array)
             foreach (var e in errors.EnumerateArray())
             {
+                // a branch without HANDOFF.md: GitHub answers the file field with null plus an error ("Could not resolve
+                // file for path 'HANDOFF.md'") at r0.refs.nodes.N.target.handoff. That is "no file", not a problem.
+                if (e.TryGetProperty("path", out var ep) && ep.ValueKind == JsonValueKind.Array && ep.GetArrayLength() > 1
+                    && ep[ep.GetArrayLength() - 1] is { ValueKind: JsonValueKind.String } last && last.GetString() == "handoff")
+                    continue;
                 var msg = Str(e, "message") ?? "GitHub error";
                 firstError ??= msg;
                 if (e.TryGetProperty("path", out var p) && p.ValueKind == JsonValueKind.Array && p.GetArrayLength() > 0
