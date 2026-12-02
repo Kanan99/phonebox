@@ -58,15 +58,22 @@ public static class WorkTracksQuery
     // ---------------------------------------------------------------- 1. discovery
 
     /// <param name="collaborators">Also the repositories the account collaborates on (others' repositories it was added to).</param>
-    public static (string Query, List<KeyValuePair<string, string>> Variables) BuildDiscovery(IReadOnlyList<string> listed, bool collaborators = false)
+    /// <param name="viewerRepos">The account's own repositories too (only a widget showing Other can use them); without, only
+    /// the listed repositories and the account's login.</param>
+    public static (string Query, List<KeyValuePair<string, string>> Variables) BuildDiscovery(IReadOnlyList<string> listed, bool collaborators = false,
+        bool viewerRepos = true)
     {
         var vars = new List<KeyValuePair<string, string>>();
         var decl = new List<string>();
         var body = new StringBuilder();
         var (first, affiliations) = collaborators
             ? (DiscoverReposWithCollaborators, "OWNER, ORGANIZATION_MEMBER, COLLABORATOR") : (DiscoverRepos, "OWNER, ORGANIZATION_MEMBER");
-        body.Append($"  viewer {{ login\n    repositories(first:{first}, ownerAffiliations:[{affiliations}], orderBy:{{field:PUSHED_AT, direction:DESC}}) {{\n");
-        body.Append($"      nodes {{ {RefsFields} }} }} }}\n");
+        if (viewerRepos)
+        {
+            body.Append($"  viewer {{ login\n    repositories(first:{first}, ownerAffiliations:[{affiliations}], orderBy:{{field:PUSHED_AT, direction:DESC}}) {{\n");
+            body.Append($"      nodes {{ {RefsFields} }} }} }}\n");
+        }
+        else body.Append("  viewer { login }\n");
         for (var i = 0; i < listed.Count; i++)
         {
             var (owner, name) = Split(listed[i]);

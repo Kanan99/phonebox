@@ -1037,6 +1037,57 @@ public sealed class WorkTracksTests : IDisposable
         Assert.True(monitor.Due(woke: false));
     }
 
+    // ---------------------------------------------------------------- only the listed repositories
+
+    [Theory]
+    [InlineData("auto", true, true, false)]   // sections set: only theirs (also with the old default "other": true saved)
+    [InlineData("auto", true, false, true)]   // no sections: everything
+    [InlineData("on", true, true, true)]
+    [InlineData("off", true, false, false)]
+    [InlineData(null, true, true, false)]     // saved before otherRepos: the old default true counts as auto
+    [InlineData(null, true, false, true)]
+    [InlineData(null, false, false, false)]   // ... and a deliberate "other": false as never
+    [InlineData(null, false, true, false)]
+    public void OtherFollowsTheChoiceAndTheSections(string? mode, bool legacyOther, bool hasSections, bool shown)
+    {
+        var (store, _) = Start(hasSections ? ["S: DevResearching/nav"] : ["# none yet"], other: legacyOther, otherRepos: mode);
+        Assert.Equal(shown, WorkTracks.OtherWanted(store.Get()));
+    }
+
+    [Theory]
+    [InlineData("Other", true)]
+    [InlineData("S, other ", true)]
+    [InlineData("S", false)]
+    public void OnlyNamingOtherShowsIt(string only, bool shown)
+    {
+        var (store, _) = Start(["S: DevResearching/nav"], otherRepos: "auto", only: only);
+        Assert.Equal(shown, WorkTracks.OtherWanted(store.Get()));
+    }
+
+    [Fact]
+    public async Task WithoutOtherOnlyTheListedRepositoriesAreAskedFor()
+    {
+        var queries = new List<string>();
+        var (store, monitor) = Start(["S: DevResearching/nav"], otherRepos: "auto", gh: Gh(queries));
+        await monitor.PollAsync(CancellationToken.None);
+        Assert.Contains("viewer { login }", queries[0]);
+        Assert.DoesNotContain("repositories(first:", queries[0]);
+        Assert.Contains("l0: repository(owner:$o0, name:$n0)", queries[0]);
+        Assert.Equal(["DevResearching/nav"], monitor.Raw!.Repos.Select(r => r.Repo)); // Kanan99/sim is in no section
+        var phone = JsonNode.Parse(JsonSerializer.Serialize(monitor.ForPhone(store.Get()), Web))!;
+        Assert.Single(phone["snapshot"]!["repos"]!.AsArray());
+    }
+
+    [Fact]
+    public void TheAccountsRepositoriesAreAskedForOnlyWithOther()
+    {
+        Assert.Contains("repositories(first:30", WorkTracksQuery.BuildDiscovery([]).Query);
+        var only = WorkTracksQuery.BuildDiscovery(["o/r"], collaborators: true, viewerRepos: false).Query;
+        Assert.DoesNotContain("repositories(first:", only);
+        Assert.DoesNotContain("COLLABORATOR", only);
+        Assert.Contains("viewer { login }", only);
+    }
+
     // ---------------------------------------------------------------- WT-3: alerts
 
     /// <summary>A repository state for the alert tracker; a branch's last commit is its "at" (or 0).</summary>
@@ -1470,7 +1521,8 @@ public sealed class WorkTracksTests : IDisposable
         Assert.Equal("lines", options["sections"]);
         Assert.Equal("number", options["days"]);
         Assert.Equal("number", options["dimHours"]);
-        Assert.Equal("bool", options["other"]);
+        Assert.Equal("select", options["otherRepos"]);
+        Assert.False(options.ContainsKey("other")); // the old boolean: still read from saved widgets, no longer offered
         Assert.Equal("bool", options["handoff"]);
         Assert.Equal("bool", options["showClosed"]);
         Assert.Equal("text", options["taskPrefixes"]);
@@ -1482,14 +1534,19 @@ public sealed class WorkTracksTests : IDisposable
     // ---------------------------------------------------------------- fixtures
 
     private (ConfigStore Store, WorkTracksMonitor Monitor) Start(string[] sections, bool widget = true, bool pageEnabled = true,
-        bool handoff = true, bool other = true, int? days = null,
+        bool handoff = true, object? other = null, int? days = null, string? otherRepos = "default", string? only = null,
         Func<IReadOnlyList<string>, CancellationToken, Task<WorkTracksMonitor.GhAnswer>>? gh = null,
         bool alerts = true, bool alertNight = false, PushStore? push = null, string? taskPrefixes = null, bool? collaborators = null)
     {
-        var options = new Dictionary<string, object> { ["sections"] = sections, ["handoff"] = handoff, ["other"] = other,
+        var options = new Dictionary<string, object> { ["sections"] = sections, ["handoff"] = handoff, ["other"] = other ?? true,
             ["alerts"] = alerts, ["alertNight"] = alertNight };
         if (days is { } d) options["days"] = d;
         if (taskPrefixes is not null) options["taskPrefixes"] = taskPrefixes;
+        // "default": the tests written when Other was a plain switch: on unless other: false; null leaves the key out (as
+        // saved before it existed)
+        if (otherRepos == "default") otherRepos = other is false ? "off" : "on";
+        if (otherRepos is not null) options["otherRepos"] = otherRepos;
+        if (only is not null) options["only"] = only;
         if (collaborators is { } col) options["collaborators"] = col;
         var json = JsonSerializer.Serialize(new
         {

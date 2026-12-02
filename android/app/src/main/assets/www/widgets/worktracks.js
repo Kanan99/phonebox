@@ -117,7 +117,11 @@ W.worktracks = {
     const path = '/work/tracks' + (!PREVIEW && page && w ? '?widget=' + encodeURIComponent(`${page.id}/${w.id}`) : '');
     const days = Math.min(90, Math.max(1, +o.days || 30));
     const dimMs = Math.max(1, +o.dimHours || 24) * 3_600_000;
-    const showOther = o.other !== false;
+    const only = String(o.only || '').split(',').map((x) => x.trim().toLowerCase()).filter(Boolean);
+    // Other (otherRepos): "on" always, "off" never, "auto" (the default) only while this widget lists no repository or
+    // "only" names Other. Saved before otherRepos existed: the old "other": false means never (true was just the default)
+    const otherMode = typeof o.otherRepos === 'string' ? o.otherRepos : o.other === false ? 'off' : 'auto';
+    const showOther = otherMode === 'on' || (otherMode !== 'off' && (!ownSections.some((s) => s.repos.length) || only.includes('other')));
     const showClosed = o.showClosed === true;
     // this widget's task id prefixes (the agent finds the ids for every widget's prefixes together; each shows its own).
     // The agent's reading of the option when it sends one (data.widget.taskPrefixes); else the same rules here (the
@@ -133,7 +137,6 @@ W.worktracks = {
       const allowed = prefixes();
       return (Array.isArray(b.tasks) ? b.tasks : []).filter((id) => typeof id === 'string' && allowed.has(id.slice(0, id.lastIndexOf('-'))));
     };
-    const only = String(o.only || '').split(',').map((x) => x.trim().toLowerCase()).filter(Boolean);
     const layout = ['board', 'summary'].includes(o.layout) ? o.layout : 'auto';
     let data = null, failed = false, fetchedAt = 0, lastKey = '';
     let dialog = null; // { backdrop, dismiss, refresh } of the open details panel

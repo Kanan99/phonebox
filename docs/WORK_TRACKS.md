@@ -26,13 +26,17 @@ so the branches are the trail. Sessions of several Claude accounts that push to 
    Repositories are separated by commas or spaces; lines starting with `#` are ignored. A repository listed twice stays
    in the first section. A line or a name that cannot be used is shown on the widget with the reason.
 
-   To add a repository later, add it to its section's line and save. Repositories with recent activity that are in no
-   section appear under **Other** with their full name, ready to copy (turn Other off in the widget's options).
+   To add a repository later, add it to its section's line and save. While a widget has no sections, it shows every
+   repository with recent activity (under **Repositories**), with its full name, ready to copy into a section. Once it
+   has sections it shows only theirs: **Show active repositories in no section (Other)** is **Only while no sections are
+   set** by default (also when **Show only these sections** names `Other`); **Always** keeps the others under **Other**,
+   **Never** hides them even without sections. A widget saved before this choice existed counts as **Only while no
+   sections are set**, unless Other was turned off in it.
 
 Options: **Days to show** (1–90, 30 by default), **Dim branches idle for (hours; blocked tracks are never dimmed)** (24),
 **Layout** (automatic: a board when the widget is wide and has at most 4 columns, otherwise a summary with one line per
 section, then the tracks that need you, then the newest), **Show only these sections** (for example `DFC` for a widget of its own, or
-`Other`), **Show active repositories in no section (Other)**, **Show the first lines of HANDOFF.md** (the status line is
+`Other`), **Show active repositories in no section (Other)** (see above), **Show the first lines of HANDOFF.md** (the status line is
 shown either way), **Alert on the phone when a track becomes blocked** (on), **Wake the screen for alerts at night too
 (23:00 to 07:00)** (off).
 
@@ -131,7 +135,8 @@ request** button.
 
 Every 3 minutes, only while an enabled page has the widget, two GraphQL requests through `gh api graphql`:
 
-1. **Discovery**: the 30 repositories of the signed-in account (its own and its organisations') with the newest pushes
+1. **Discovery**: only while a widget shows Other, the 30 repositories of the signed-in account (its own and its
+   organisations') with the newest pushes
    (with **Also find repositories you collaborate on**, 40, including other people's repositories it was added to as a
    collaborator; one widget with it on is enough, since this request serves all widgets),
    plus every repository a section lists (also other owners'); for each its default branch, last push, and the name and

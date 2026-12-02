@@ -218,7 +218,25 @@ public static partial class WorkTracks
     internal static bool CollaboratorsWanted(AgentConfig cfg) => Widgets(cfg).Any(w => w.Bool("collaborators") == true);
 
     /// <summary>An enabled widget shows the active repositories that are in none of its sections (on by default).</summary>
-    internal static bool OtherWanted(AgentConfig cfg) => Widgets(cfg).Any(w => w.Bool("other") != false);
+    internal static bool OtherWanted(AgentConfig cfg) => Widgets(cfg).Any(OtherFor);
+
+    /// <summary>
+    /// A widget shows Other (option otherRepos): "on" always, "off" never, "auto" (the default) only while the widget lists
+    /// no repository or its "only" names Other, so a new widget shows everything and one with sections only its own.
+    /// Without otherRepos (saved before it existed), the old boolean "other": false still means never; true was only the
+    /// default the settings page wrote into every widget, so it means auto.
+    /// </summary>
+    internal static bool OtherFor(WidgetConfig w)
+    {
+        var mode = w.Str("otherRepos") ?? (w.Bool("other") == false ? "off" : "auto");
+        return mode switch
+        {
+            "on" => true,
+            "off" => false,
+            _ => !Sections(RawLines(w)).Listed.Any()
+                || (w.Str("only") ?? "").Split(',').Any(x => x.Trim().Equals("other", StringComparison.OrdinalIgnoreCase)),
+        };
+    }
 
     /// <summary>
     /// A widget's task id prefixes: the option as a text ("RL, DEP D": commas or spaces) or a list; without the option the
