@@ -7,13 +7,23 @@ namespace PhoneBox.Agent;
 public sealed record WorkTracksSection(string Name, IReadOnlyList<string> Repos);
 
 /// <summary>
+/// The status a work-track session writes on line 1 of HANDOFF.md:
+/// <c>&lt;!-- track: state=blocked; waiting=Proceed on step 3; decisions=2; at=2026-12-02T13:40Z --&gt;</c>.
+/// State: working, blocked, review or done (lower case), or any other value as written (cut). At: unix ms, null without
+/// a readable time.
+/// </summary>
+public sealed record TrackStatus(string State, string? Waiting, int? Decisions, long? At);
+
+/// <summary>
 /// One branch with commits in the window. Ahead / Behind: against the repository's default branch, null when GitHub could
 /// not compare them (unrelated histories, or Ref.compare is off). LastCommitAt: the tip commit's date (GitHub keeps no
-/// push time on a branch). Handoff: the first lines of HANDOFF.md on that branch, null when it has none (or no widget
-/// shows them).
+/// push time on a branch). Subject / WorkAt: the newest commit that is not a status-only commit (subject starting with
+/// "handoff:"), so a status update does not make the branch look freshly worked on; WorkAt is null when the last commits
+/// are all status commits. Handoff: the first lines of HANDOFF.md without its status line, null when the branch has none
+/// (or no widget shows them). Status: that status line, sent whatever the HANDOFF option says.
 /// </summary>
 public sealed record WorkTrack(string Name, long LastCommitAt, int? Ahead, int? Behind, string Subject,
-    IReadOnlyList<string> Tasks, IReadOnlyList<string>? Handoff);
+    IReadOnlyList<string> Tasks, IReadOnlyList<string>? Handoff, TrackStatus? Status = null, long? WorkAt = null);
 
 /// <summary>
 /// One repository: its default branch, last push, and its branches in the window (newest first). Hidden: branches in the
@@ -44,6 +54,8 @@ public static partial class WorkTracks
     internal const int HandoffLineChars = 160;
     internal const int SubjectChars = 200;
     internal const int SectionNameChars = 24;
+    internal const int WaitingChars = 120;
+    internal const int StateChars = 24;
 
     // GitHub's own rules: an owner is letters, digits and single hyphens (39 at most); a repository name letters, digits, ".", "_", "-"
     [GeneratedRegex(@"^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$")]
@@ -51,6 +63,10 @@ public static partial class WorkTracks
 
     [GeneratedRegex(@"^[A-Za-z0-9._-]{1,100}$")]
     private static partial Regex RepoNameRegex();
+
+    // line 1 of HANDOFF.md: "<!-- track: key=value; key=value -->", the comment alone on the line (the body stops at the first "-->")
+    [GeneratedRegex(@"^\s*<!--\s*track:(?<body>(?:(?!-->).)*)-->\s*$", RegexOptions.IgnoreCase)]
+    private static partial Regex TrackLineRegex();
 
     // RL-nn, DEP-nn, D-nn, X-nn: not inside a longer word ("XD-1", "MD-5") and not followed by more digits
     [GeneratedRegex(@"(?<![A-Za-z0-9])(?:RL|DEP|D|X)-[0-9]{1,4}(?![0-9])")]
@@ -139,6 +155,66 @@ public static partial class WorkTracks
     /// <summary>The task ids in a text, in order of appearance, each once.</summary>
     public static IEnumerable<string> TaskIds(string? text) =>
         string.IsNullOrEmpty(text) ? [] : TaskRegex().Matches(text).Select(m => m.Value).Distinct(StringComparer.Ordinal);
+
+    /// <summary>
+    /// A track status line, or null when the line is not one or has no state (a malformed line is ignored, never an
+    /// error). Keys are separated by ";" in any order; unknown keys are skipped; a value cannot hold ";".
+    /// </summary>
+    public static TrackStatus? ParseTrackLine(string? line)
+    {
+        if (line is null) return null;
+        var m = TrackLineRegex().Match(line.TrimStart('\uFEFF').TrimEnd('\r'));
+        if (!m.Success) return null;
+        string? state = null, waiting = null;
+        int? decisions = null;
+        long? at = null;
+        foreach (var part in m.Groups["body"].Value.Split(';'))
+        {
+            var eq = part.IndexOf('=');
+            if (eq <= 0) continue;
+            var value = Printable(part[(eq + 1)..]).Trim();
+            switch (part[..eq].Trim().ToLowerInvariant())
+            {
+                case "state": state = value; break;
+                case "waiting": waiting = value.Length == 0 ? null : Cut(value, WaitingChars); break;
+                case "decisions":
+                    decisions = int.TryParse(value, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var d) ? d : null;
+                    break;
+                case "at":
+                    at = DateTimeOffset.TryParse(value, System.Globalization.CultureInfo.InvariantCulture,
+                        System.Globalization.DateTimeStyles.AssumeUniversal | System.Globalization.DateTimeStyles.AdjustToUniversal, out var t)
+                        ? t.ToUnixTimeMilliseconds() : null;
+                    break;
+            }
+        }
+        if (string.IsNullOrEmpty(state)) return null;
+        var lower = state.ToLowerInvariant();
+        state = lower is "working" or "blocked" or "review" or "done" ? lower : Cut(state, StateChars);
+        return new(state, waiting, decisions, at);
+    }
+
+    /// <summary>
+    /// HANDOFF.md split into its status line (line 1 only; a "&lt;!-- track:" comment there is left out of the lines even
+    /// when it cannot be read) and its first <see cref="HandoffLines"/> lines. Null text: no file.
+    /// </summary>
+    public static (TrackStatus? Status, IReadOnlyList<string>? Head) ReadHandoff(string? text)
+    {
+        if (text is null) return (null, null);
+        var t = text.TrimStart('\uFEFF');
+        var nl = t.IndexOf('\n');
+        var first = (nl < 0 ? t : t[..nl]).TrimEnd('\r');
+        if (!TrackLineRegex().IsMatch(first)) return (null, HandoffHead(t));
+        return (ParseTrackLine(first), HandoffHead(nl < 0 ? "" : t[(nl + 1)..]));
+    }
+
+    /// <summary>A status-only commit (the convention in docs/WORK_TRACKS.md): its subject starts with "handoff:".</summary>
+    public static bool IsStatusCommit(string? subject) =>
+        subject is not null && subject.TrimStart().StartsWith("handoff:", StringComparison.OrdinalIgnoreCase);
+
+    // no control, format (bidi overrides, zero-width) or line/paragraph separator characters: the text is shown on the phone
+    private static string Printable(string s) => new(s.Where(c => System.Globalization.CharUnicodeInfo.GetUnicodeCategory(c) is not
+        (System.Globalization.UnicodeCategory.Control or System.Globalization.UnicodeCategory.Format
+            or System.Globalization.UnicodeCategory.LineSeparator or System.Globalization.UnicodeCategory.ParagraphSeparator)).ToArray());
 
     /// <summary>The first <see cref="HandoffLines"/> non-empty lines, each cut at <see cref="HandoffLineChars"/> characters.</summary>
     public static IReadOnlyList<string>? HandoffHead(string? text) => text is null ? null

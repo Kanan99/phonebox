@@ -17,7 +17,7 @@ public static class WorkTracksQuery
 {
     internal const int DiscoverRepos = 30;
     internal const int BranchesListed = 100;
-    internal const int MaxBranchesPerRepo = 20;
+    internal const int MaxBranchesPerRepo = 50;
     internal const int MaxBranches = 150;
     internal const int HistoryDepth = 10;
 
@@ -102,21 +102,23 @@ public static class WorkTracksQuery
     }
 
     /// <summary>
-    /// What to show: listed repositories always; others when pushed (or with a branch commit) in the window and not
-    /// archived. Branches: those with commits in the window other than the default one, newest first, at most
-    /// <see cref="MaxBranchesPerRepo"/> per repository and <see cref="MaxBranches"/> in all.
+    /// What to show: listed repositories always; others (only while <paramref name="others"/>, i.e. a widget shows Other)
+    /// when pushed (or with a branch commit) in the window and not archived. Branches: those with commits in the window
+    /// other than the default one, newest first, at most <see cref="MaxBranchesPerRepo"/> per repository and
+    /// <see cref="MaxBranches"/> in all. Listed repositories take the budget first, so busy unlisted ones cannot crowd
+    /// a section's branches out.
     /// </summary>
-    public static List<Pick> Choose(IEnumerable<RepoInfo> repos, IReadOnlyCollection<string> listed, DateTimeOffset now, int days)
+    public static List<Pick> Choose(IEnumerable<RepoInfo> repos, IReadOnlyCollection<string> listed, DateTimeOffset now, int days, bool others = true)
     {
         var since = now - TimeSpan.FromDays(days);
         var isListed = new HashSet<string>(listed, StringComparer.OrdinalIgnoreCase);
         var picks = new List<Pick>();
         var budget = MaxBranches;
-        foreach (var r in repos.OrderByDescending(r => r.PushedAt ?? DateTimeOffset.MinValue))
+        foreach (var r in repos.OrderByDescending(r => isListed.Contains(r.Repo)).ThenByDescending(r => r.PushedAt ?? DateTimeOffset.MinValue))
         {
             var recent = r.Branches.Where(b => b.At >= since && b.Name != r.Main).OrderByDescending(b => b.At).Select(b => b.Name).ToList();
             var active = (r.PushedAt is { } p && p >= since) || recent.Count > 0;
-            if (!isListed.Contains(r.Repo) && (r.Archived || !active || r.Error is not null)) continue;
+            if (!isListed.Contains(r.Repo) && (!others || r.Archived || !active || r.Error is not null)) continue;
             var take = Math.Min(Math.Min(recent.Count, MaxBranchesPerRepo), budget);
             budget -= take;
             picks.Add(new(r, recent.Take(take).ToList(), recent.Count - take));
@@ -150,7 +152,7 @@ public static class WorkTracksQuery
                 body.Append($"    b{k}: ref(qualifiedName:$r{i}_{k}) {{ name\n");
                 if (compare) body.Append($"      compare(headRef:$m{i}) {{ aheadBy behindBy }}\n");
                 body.Append("      target { ... on Commit { committedDate messageHeadline\n");
-                body.Append($"        history(first:{HistoryDepth}) {{ nodes {{ messageHeadline }} }}\n");
+                body.Append($"        history(first:{HistoryDepth}) {{ nodes {{ messageHeadline committedDate }} }}\n");
                 if (f.Handoff) body.Append("        handoff: file(path:\"HANDOFF.md\") { object { ... on Blob { text isBinary } } }\n");
                 body.Append("      } } }\n");
             }
@@ -203,11 +205,19 @@ public static class WorkTracksQuery
             behind = Int(c, "aheadBy");
             ahead = Int(c, "behindBy");
         }
-        var subjects = new List<string>();
+        var history = new List<(string Subject, DateTimeOffset? At)>();
         if (commit.TryGetProperty("history", out var h) && h.ValueKind == JsonValueKind.Object
             && h.TryGetProperty("nodes", out var hn) && hn.ValueKind == JsonValueKind.Array)
-            subjects.AddRange(hn.EnumerateArray().Select(x => Str(x, "messageHeadline")).OfType<string>());
-        var subject = Str(commit, "messageHeadline") ?? subjects.FirstOrDefault() ?? "";
+            foreach (var x in hn.EnumerateArray())
+                if (Str(x, "messageHeadline") is { } line)
+                    history.Add((line, DateTimeOffset.TryParse(Str(x, "committedDate"), out var c2) ? c2 : null));
+        var subjects = history.Select(x => x.Subject).ToList();
+        // the newest commit that is real work, not a status update ("handoff: ..."): its subject and time describe the row
+        var work = history.FirstOrDefault(x => !WorkTracks.IsStatusCommit(x.Subject));
+        var subject = work.Subject ?? Str(commit, "messageHeadline") ?? subjects.FirstOrDefault() ?? "";
+        // all fetched commits are status commits: the real work is older than the oldest of them, so that is the time shown
+        long? workAt = work.Subject is not null ? (work.At ?? at).ToUnixTimeMilliseconds()
+            : history.Count > 0 && history[^1].At is { } oldest ? oldest.ToUnixTimeMilliseconds() : null;
         // the branch's own commits only: the newest "ahead" ones (just the tip when the comparison is unknown)
         var own = subjects.Take(Math.Clamp(ahead ?? 1, 0, HistoryDepth));
         var tasks = WorkTracks.TaskIds(name).Concat(own.SelectMany(WorkTracks.TaskIds)).Distinct(StringComparer.Ordinal).ToList();
@@ -216,8 +226,9 @@ public static class WorkTracksQuery
             && f.TryGetProperty("object", out var blob) && blob.ValueKind == JsonValueKind.Object
             && !(blob.TryGetProperty("isBinary", out var bin) && bin.ValueKind == JsonValueKind.True))
             handoff = Str(blob, "text");
+        var (status, head) = WorkTracks.ReadHandoff(handoff);
         return new(name, at.ToUnixTimeMilliseconds(), ahead, behind, WorkTracks.Cut(subject, WorkTracks.SubjectChars), tasks,
-            WorkTracks.HandoffHead(handoff));
+            head, status, workAt);
     }
 
     // ---------------------------------------------------------------- shared

@@ -157,11 +157,11 @@ public sealed class WorkTracksTests : IDisposable
     {
         var found = WorkTracksQuery.ParseDiscovery(DiscoveryAnswer(), ["DevResearching/nav", "Kanan99/gone"]);
         var picks = WorkTracksQuery.Choose(found.Repos, ["DevResearching/nav", "Kanan99/gone"], Now, 30);
-        // old (pushed 40 days ago) and archived are not listed: left out; nav and gone are listed: kept
-        Assert.Equal(["Kanan99/sim", "DevResearching/nav", "Kanan99/gone"], picks.Select(p => p.Repo.Repo));
+        // old (pushed 40 days ago) and archived are not listed: left out; nav and gone are listed: kept, and read first
+        Assert.Equal(["DevResearching/nav", "Kanan99/gone", "Kanan99/sim"], picks.Select(p => p.Repo.Repo));
         // GitHub listed them oldest first; the 45-day-old branch and main itself are left out
-        Assert.Equal(["claude/new", "feat/RL-14", "fix/DEP-03"], picks[0].Branches);
-        Assert.Empty(picks[1].Branches); // nav: listed, no recent branch
+        Assert.Equal(["claude/new", "feat/RL-14", "fix/DEP-03"], picks[SimIndex(picks)].Branches);
+        Assert.Empty(picks[0].Branches); // nav: listed, no recent branch
     }
 
     [Fact]
@@ -175,14 +175,194 @@ public sealed class WorkTracksTests : IDisposable
     [Fact]
     public void BranchesAreCappedPerRepositoryAndInAll()
     {
-        var many = Enumerable.Range(0, 25).Select(i => ($"b{i}", Now.AddHours(-i))).ToList();
-        var repos = Enumerable.Range(0, 8).Select(i => new WorkTracksQuery.RepoInfo($"o/r{i}", "main", Now.AddHours(-i), false, many, false, null)).ToList();
+        var many = Enumerable.Range(0, 60).Select(i => ($"b{i}", Now.AddHours(-i))).ToList();
+        var repos = Enumerable.Range(0, 4).Select(i => new WorkTracksQuery.RepoInfo($"o/r{i}", "main", Now.AddHours(-i), false, many, false, null)).ToList();
         var picks = WorkTracksQuery.Choose(repos, [], Now, 30);
-        Assert.Equal(WorkTracksQuery.MaxBranchesPerRepo, picks[0].Branches.Count);
-        Assert.Equal(5, picks[0].Hidden);
+        Assert.Equal(50, WorkTracksQuery.MaxBranchesPerRepo);
+        Assert.Equal((50, 10), (picks[0].Branches.Count, picks[0].Hidden));
         Assert.Equal(WorkTracksQuery.MaxBranches, picks.Sum(p => p.Branches.Count));
-        // 7 repositories × 20 = 140: the last one gets the 10 left of the 150, the other 15 of its branches are hidden
-        Assert.Equal((10, 15), (picks[7].Branches.Count, picks[7].Hidden));
+        // 3 repositories × 50 = 150: nothing is left for the fourth, all 60 of its branches are hidden
+        Assert.Equal((0, 60), (picks[3].Branches.Count, picks[3].Hidden));
+    }
+
+    [Fact]
+    public void AnOlderBranchInABusyRepositoryIsStillFetched()
+    {
+        // 30 branches in the window: before WT-1 only the newest 20 were fetched, so an older blocked one was never read
+        var branches = Enumerable.Range(0, 30).Select(i => ($"b{i}", Now.AddDays(-i * 0.9))).ToList();
+        var pick = WorkTracksQuery.Choose([new("o/r", "main", Now, false, branches, false, null)], [], Now, 30).Single();
+        Assert.Equal(30, pick.Branches.Count);
+        Assert.Equal(0, pick.Hidden);
+    }
+
+    [Fact]
+    public void ListedRepositoriesAreReadBeforeBusyUnlistedOnes()
+    {
+        var busy = Enumerable.Range(0, 60).Select(i => ($"b{i}", Now.AddHours(-i))).ToList();
+        var repos = Enumerable.Range(0, 3).Select(i => new WorkTracksQuery.RepoInfo($"o/busy{i}", "main", Now.AddMinutes(-i), false, busy, false, null)).ToList();
+        repos.Add(new("o/listed", "main", Now.AddDays(-2), false, [("feat/blocked", Now.AddDays(-2))], false, null));
+        var picks = WorkTracksQuery.Choose(repos, ["o/listed"], Now, 30);
+        Assert.Equal("o/listed", picks[0].Repo.Repo); // pushed last of all, but listed: read first
+        Assert.Equal(["feat/blocked"], picks[0].Branches);
+        Assert.Equal(WorkTracksQuery.MaxBranches, picks.Sum(p => p.Branches.Count));
+        // with no widget showing Other, unlisted repositories are not read at all
+        Assert.Equal(["o/listed"], WorkTracksQuery.Choose(repos, ["o/listed"], Now, 30, others: false).Select(p => p.Repo.Repo));
+    }
+
+    // ---------------------------------------------------------------- WT-1: the track status line
+
+    [Fact]
+    public void AFullStatusLineIsRead()
+    {
+        var s = WorkTracks.ParseTrackLine("<!-- track: state=blocked; waiting=Proceed on plan step 3; decisions=2; at=2026-12-02T13:40Z -->")!;
+        Assert.Equal(new TrackStatus("blocked", "Proceed on plan step 3", 2, DateTimeOffset.Parse("2026-12-02T13:40:00Z").ToUnixTimeMilliseconds()), s);
+    }
+
+    [Theory]
+    [InlineData("<!-- track: state=working -->", "working", null, null, false)]                                    // missing keys
+    [InlineData("<!-- track: at=2026-12-02T13:40:05Z;decisions=0 ; state=review -->", "review", null, 0, true)]    // other order, spaces
+    [InlineData("<!--track:state=done;owner=me;x-->", "done", null, null, false)]                                 // extra keys, no spaces
+    [InlineData("<!-- track: state=Blocked; waiting= a; b -->", "blocked", "a", null, false)]                      // case; ';' ends a value
+    [InlineData("  <!-- TRACK: state=paused; waiting=GPU queue -->  ", "paused", "GPU queue", null, false)]        // unknown state as written
+    [InlineData("<!-- track: state=blocked; decisions=two; at=yesterday -->", "blocked", null, null, false)]       // unreadable values dropped
+    [InlineData("\uFEFF<!-- track: state=working -->\r", "working", null, null, false)]                              // BOM and CRLF
+    public void StatusLinesAreReadTolerantly(string line, string state, string? waiting, int? decisions, bool hasAt)
+    {
+        var s = WorkTracks.ParseTrackLine(line)!;
+        Assert.Equal((state, waiting, decisions, hasAt), (s.State, s.Waiting, s.Decisions, s.At is not null));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("# Handoff")]
+    [InlineData("<!-- track: waiting=no state -->")]
+    [InlineData("<!-- track: state= -->")]
+    [InlineData("<!-- track: state=blocked")]
+    [InlineData("<!-- not a track line: state=blocked -->")]
+    [InlineData("track: state=blocked")]
+    public void AMalformedStatusLineIsIgnored(string line) => Assert.Null(WorkTracks.ParseTrackLine(line));
+
+    [Theory]
+    [InlineData("<!-- track: state=working --> <!-- note -->")]   // a second comment: the line is not a status line alone
+    [InlineData("<!-- track: state=working --> trailing text")]
+    public void TheStatusCommentMustBeAloneOnItsLine(string line) => Assert.Null(WorkTracks.ParseTrackLine(line));
+
+    [Fact]
+    public void InvisibleAndDirectionCharactersAreDropped()
+    {
+        var s = WorkTracks.ParseTrackLine("<!-- track: state=blocked; waiting=\u202Eevorppa\u200B now\u2028 -->")!;
+        Assert.Equal("evorppa now", s.Waiting);
+    }
+
+    [Fact]
+    public void LongValuesAreCutAndControlCharactersDropped()
+    {
+        var s = WorkTracks.ParseTrackLine($"<!-- track: state={new string('s', 40)}; waiting={new string('w', 300)}\u0007 -->")!;
+        Assert.Equal(WorkTracks.StateChars, s.State.Length);
+        Assert.Equal(WorkTracks.WaitingChars, s.Waiting!.Length);
+        Assert.DoesNotContain('\u0007', s.Waiting);
+    }
+
+    [Fact]
+    public void TheStatusLineIsTakenOutOfTheHandoffLines()
+    {
+        var text = "<!-- track: state=blocked; waiting=Proceed -->\r\n# HANDOFF\n" + string.Join("\n", Enumerable.Range(1, 9).Select(i => $"line {i}"));
+        var (status, head) = WorkTracks.ReadHandoff(text);
+        Assert.Equal("blocked", status!.State);
+        Assert.Equal(8, head!.Count);
+        Assert.Equal("# HANDOFF", head[0]); // the status line did not use up one of the 8
+        Assert.Equal("line 7", head[7]);
+    }
+
+    [Fact]
+    public void AStatusLineNotOnLineOneIsJustText()
+    {
+        var (status, head) = WorkTracks.ReadHandoff("# HANDOFF\n<!-- track: state=blocked -->\nmore");
+        Assert.Null(status);
+        Assert.Equal(["# HANDOFF", "<!-- track: state=blocked -->", "more"], head);
+    }
+
+    [Fact]
+    public void AnUnreadableStatusLineIsLeftOutButIgnored()
+    {
+        var (status, head) = WorkTracks.ReadHandoff("<!-- track: waiting=forgot the state -->\nWhere it stands");
+        Assert.Null(status);
+        Assert.Equal(["Where it stands"], head);
+        Assert.Equal((null, null), WorkTracks.ReadHandoff(null));
+        Assert.Empty(WorkTracks.ReadHandoff("<!-- track: state=done -->").Head!);
+    }
+
+    [Theory]
+    [InlineData("handoff: blocked on plan step 3 [skip ci]", true)]
+    [InlineData("  Handoff: update", true)]
+    [InlineData("Update HANDOFF.md", false)]
+    [InlineData("RL-14: handoff: not at the start", false)]
+    public void StatusCommitsAreRecognised(string subject, bool status) => Assert.Equal(status, WorkTracks.IsStatusCommit(subject));
+
+    [Fact]
+    public void StatusCommitsDoNotMakeABranchLookWorkedOn()
+    {
+        var json = Data(new JsonObject
+        {
+            ["d0"] = new JsonObject
+            {
+                ["b0"] = new JsonObject
+                {
+                    ["compare"] = new JsonObject { ["aheadBy"] = 0, ["behindBy"] = 4 },
+                    ["target"] = new JsonObject
+                    {
+                        ["committedDate"] = Iso(Now.AddMinutes(-5)),
+                        ["messageHeadline"] = "handoff: blocked [skip ci]",
+                        ["history"] = new JsonObject { ["nodes"] = new JsonArray(
+                            new JsonObject { ["messageHeadline"] = "handoff: blocked [skip ci]", ["committedDate"] = Iso(Now.AddMinutes(-5)) },
+                            new JsonObject { ["messageHeadline"] = "handoff: working", ["committedDate"] = Iso(Now.AddDays(-1)) },
+                            new JsonObject { ["messageHeadline"] = "RL-14: curriculum stages", ["committedDate"] = Iso(Now.AddDays(-3)) },
+                            new JsonObject { ["messageHeadline"] = "X-02 bump schema", ["committedDate"] = Iso(Now.AddDays(-4)) }) },
+                        ["handoff"] = new JsonObject { ["object"] = new JsonObject { ["text"] = "<!-- track: state=blocked; waiting=Proceed -->\n# HANDOFF\nplan ready", ["isBinary"] = false } },
+                    },
+                },
+            },
+        });
+        var pick = new WorkTracksQuery.Pick(new("o/r", "main", Now, false, [], false, null), ["feat/RL-14"], 0);
+        var b = WorkTracksQuery.ParseDetails(json, [pick]).Repos[0].Branches.Single();
+        Assert.Equal("RL-14: curriculum stages", b.Subject);
+        Assert.Equal(Now.AddDays(-3).ToUnixTimeMilliseconds(), b.WorkAt);
+        Assert.Equal(Now.AddMinutes(-5).ToUnixTimeMilliseconds(), b.LastCommitAt); // still in the window by its last commit
+        Assert.Equal(["RL-14", "X-02"], b.Tasks);
+        Assert.Equal(("blocked", "Proceed"), (b.Status!.State, b.Status.Waiting));
+        Assert.Equal(["# HANDOFF", "plan ready"], b.Handoff);
+    }
+
+    [Fact]
+    public void WhenEveryFetchedCommitIsAStatusCommitTheOldestIsTheLastWork()
+    {
+        var nodes = new JsonArray(Enumerable.Range(0, 3).Select(i => (JsonNode)new JsonObject
+        {
+            ["messageHeadline"] = $"handoff: blocked {i}",
+            ["committedDate"] = Iso(Now.AddDays(-i)),
+        }).ToArray());
+        var json = Data(new JsonObject { ["d0"] = new JsonObject { ["b0"] = new JsonObject
+        {
+            ["target"] = new JsonObject { ["committedDate"] = Iso(Now), ["messageHeadline"] = "handoff: blocked 0", ["history"] = new JsonObject { ["nodes"] = nodes } },
+        } } });
+        var pick = new WorkTracksQuery.Pick(new("o/r", "main", Now, false, [], false, null), ["feat/x"], 0);
+        var b = WorkTracksQuery.ParseDetails(json, [pick]).Repos[0].Branches.Single();
+        Assert.Equal(Now.AddDays(-2).ToUnixTimeMilliseconds(), b.WorkAt);
+    }
+
+    [Fact]
+    public async Task TheStatusReachesThePhoneWithTheHandoffLinesOnOrOff()
+    {
+        foreach (var handoff in new[] { true, false })
+        {
+            var (store, monitor) = Start(["S: DevResearching/nav"], handoff: handoff, gh: Gh([]));
+            await monitor.PollAsync(CancellationToken.None);
+            var repos = JsonSerializer.SerializeToNode(monitor.ForPhone(store.Get()), Web)!["snapshot"]!["repos"]!.AsArray();
+            var branch = repos.Single(r => (string)r!["repo"]! == "Kanan99/sim")!["branches"]![0]!;
+            Assert.Equal("blocked", (string)branch["status"]!["state"]!);
+            Assert.Equal("Proceed on plan step 3", (string)branch["status"]!["waiting"]!);
+            Assert.Equal(handoff, branch["handoff"] is not null);
+        }
     }
 
     [Fact]
@@ -198,25 +378,27 @@ public sealed class WorkTracksTests : IDisposable
     public void DetailsAskOnlyForPickedBranchesByVariables()
     {
         var picks = Picks();
+        var i = SimIndex(picks);
         var (query, vars) = WorkTracksQuery.BuildDetails(picks, new());
         Assert.DoesNotContain("feat/RL-14", query);
         Assert.DoesNotContain("Kanan99", query);
-        Assert.Contains("d0: repository", query);
-        Assert.DoesNotContain("d1: repository", query); // nav has no picked branch
-        Assert.Contains(vars, v => v.Key == "r0_1" && v.Value == "refs/heads/feat/RL-14");
-        Assert.Contains("compare(headRef:$m0)", query);
+        Assert.Contains($"d{i}: repository", query);
+        Assert.Single(System.Text.RegularExpressions.Regex.Matches(query, @"d\d+: repository")); // nav has no picked branch
+        Assert.Contains(vars, v => v.Key == $"r{i}_1" && v.Value == "refs/heads/feat/RL-14");
+        Assert.Contains($"compare(headRef:$m{i})", query);
         Assert.Contains("file(path:\"HANDOFF.md\")", query);
         var (bare, bareVars) = WorkTracksQuery.BuildDetails(picks, new(Compare: false, Handoff: false));
         Assert.DoesNotContain("compare", bare);
         Assert.DoesNotContain("HANDOFF", bare);
-        Assert.DoesNotContain(bareVars, v => v.Key == "m0");
+        Assert.DoesNotContain(bareVars, v => v.Key == $"m{i}");
     }
 
     [Fact]
     public void DetailsAreReadWithAheadBehindSwapped()
     {
-        var (repos, rate) = WorkTracksQuery.ParseDetails(DetailsAnswer(), Picks());
-        var sim = repos[0];
+        var picks = Picks();
+        var (repos, rate) = WorkTracksQuery.ParseDetails(DetailsAnswer("d" + SimIndex(picks)), picks);
+        var sim = repos.Single(r => r.Repo == "Kanan99/sim");
         Assert.Null(sim.Error);
         Assert.True(sim.More);
         // claude/new was deleted between the two requests: left out
@@ -226,20 +408,21 @@ public sealed class WorkTracksTests : IDisposable
         Assert.Equal(["RL-14", "X-02"], b.Tasks); // its own three commits; D-9 is a main commit further down
         Assert.Equal(["# HANDOFF", "Next: eval vs. SITL baseline"], b.Handoff);
         Assert.Null(sim.Branches[1].Handoff); // its "Could not resolve file" error is not a repository error
-        Assert.Equal("DevResearching/nav", repos[1].Repo);
-        Assert.Empty(repos[1].Branches);
+        Assert.Empty(repos.Single(r => r.Repo == "DevResearching/nav").Branches);
         Assert.Equal(3, rate!.Cost);
     }
 
     [Fact]
     public void ARepositoryWhoseBranchesFailedSaysSo()
     {
-        var json = Data(new JsonObject { ["d0"] = null }, new JsonArray(new JsonObject
+        var picks = Picks();
+        var alias = "d" + SimIndex(picks);
+        var json = Data(new JsonObject { [alias] = null }, new JsonArray(new JsonObject
         {
-            ["path"] = new JsonArray("d0"),
+            ["path"] = new JsonArray(alias),
             ["message"] = "Something went wrong while executing your query.",
         }));
-        Assert.Equal("Something went wrong while executing your query.", WorkTracksQuery.ParseDetails(json, Picks()).Repos[0].Error);
+        Assert.Equal("Something went wrong while executing your query.", WorkTracksQuery.ParseDetails(json, picks).Repos[SimIndex(picks)].Error);
     }
 
     [Fact]
@@ -276,12 +459,14 @@ public sealed class WorkTracksTests : IDisposable
         await monitor.PollAsync(CancellationToken.None);
         Assert.Equal(2, queries.Count);
         Assert.Contains("viewer", queries[0]);
-        Assert.Contains("d0: repository", queries[1]);
+        Assert.Matches(@"d\d+: repository", queries[1]);
         var snap = monitor.Raw!;
         Assert.Null(snap.Error);
         Assert.Equal(("Kanan99", 30), (snap.Viewer, snap.Days));
-        Assert.Equal(["Kanan99/sim", "DevResearching/nav", "Kanan99/gone"], snap.Repos.Select(r => r.Repo));
-        Assert.Equal("Could not resolve to a Repository with the name 'Kanan99/gone'.", snap.Repos[2].Error);
+        // the listed repositories first, then the active unlisted one
+        Assert.Equal(["DevResearching/nav", "Kanan99/gone", "Kanan99/sim"], snap.Repos.Select(r => r.Repo));
+        Assert.Equal("Could not resolve to a Repository with the name 'Kanan99/gone'.", snap.Repos[1].Error);
+        Assert.Equal(2, snap.Repos[2].Branches.Count);
         Assert.Equal(Now + WorkTracksMonitor.PollEvery, monitor.NextPoll);
     }
 
@@ -310,7 +495,7 @@ public sealed class WorkTracksTests : IDisposable
             if (args[3].Contains("viewer")) return Task.FromResult(new WorkTracksMonitor.GhAnswer(0, DiscoveryAnswer(), ""));
             return Task.FromResult(++details == 1
                 ? new WorkTracksMonitor.GhAnswer(1, """{"errors":[{"message":"Field 'file' doesn't exist on type 'Commit'"}]}""", "")
-                : new WorkTracksMonitor.GhAnswer(0, DetailsAnswer(), ""));
+                : new WorkTracksMonitor.GhAnswer(0, DetailsAnswer(SimAlias(args[3])), ""));
         });
         await monitor.PollAsync(CancellationToken.None);
         Assert.Equal(3, queries.Count);
@@ -332,7 +517,7 @@ public sealed class WorkTracksTests : IDisposable
         fail = true;
         await monitor.PollAsync(CancellationToken.None);
         Assert.Equal("gh: error connecting to api.github.com", monitor.Raw!.Error);
-        Assert.Equal(2, monitor.Raw.Repos[0].Branches.Count);
+        Assert.Equal(2, monitor.Raw.Repos.Single(r => r.Repo == "Kanan99/sim").Branches.Count);
         Assert.Equal(Now + TimeSpan.FromMinutes(3), monitor.NextPoll);
         await monitor.PollAsync(CancellationToken.None);
         Assert.Equal(Now + TimeSpan.FromMinutes(6), monitor.NextPoll);
@@ -457,7 +642,7 @@ public sealed class WorkTracksTests : IDisposable
     {
         queries.Add(args[3]);
         var discovery = args[3].Contains("viewer");
-        return Task.FromResult(new WorkTracksMonitor.GhAnswer(1, discovery ? DiscoveryAnswer() : DetailsAnswer(), ""));
+        return Task.FromResult(new WorkTracksMonitor.GhAnswer(1, discovery ? DiscoveryAnswer() : DetailsAnswer(SimAlias(args[3])), ""));
     };
 
     private static string Data(JsonObject data, JsonArray? errors = null)
@@ -543,21 +728,27 @@ public sealed class WorkTracksTests : IDisposable
             },
         };
 
+    /// <summary>The alias the details request gives sim (the only picked repository with branches in these fixtures).</summary>
+    private static string SimAlias(string query) => System.Text.RegularExpressions.Regex.Match(query, @"(d\d+): repository").Groups[1].Value;
+
+    private static int SimIndex(List<WorkTracksQuery.Pick> picks) => picks.FindIndex(p => p.Repo.Repo == "Kanan99/sim");
+
     /// <summary>The details of sim's picked branches: claude/new deleted meanwhile (null), feat/RL-14, fix/DEP-03 without HANDOFF.md.</summary>
-    private static string DetailsAnswer() => Data(new JsonObject
+    private static string DetailsAnswer(string alias = "d0") => Data(new JsonObject
     {
         ["rateLimit"] = new JsonObject { ["limit"] = 5000, ["cost"] = 3, ["remaining"] = 4987, ["resetAt"] = "2026-12-02T12:40:00Z" },
-        ["d0"] = new JsonObject
+        [alias] = new JsonObject
         {
             ["b0"] = null,
             ["b1"] = Detail(Now.AddHours(-3), "RL-14: curriculum stages", aheadBy: 1, behindBy: 3,
-                history: ["RL-14: curriculum stages", "X-02 bump obs schema", "wip", "D-9 on main"], handoff: "# HANDOFF\n\nNext: eval vs. SITL baseline\n"),
+                history: ["RL-14: curriculum stages", "X-02 bump obs schema", "wip", "D-9 on main"],
+                handoff: "<!-- track: state=blocked; waiting=Proceed on plan step 3; decisions=1 -->\n# HANDOFF\n\nNext: eval vs. SITL baseline\n"),
             ["b2"] = Detail(Now.AddDays(-5), "DEP-03 retry param fetch", aheadBy: 6, behindBy: 2),
         },
     }, new JsonArray(new JsonObject
     {
         ["type"] = "NOT_FOUND",
-        ["path"] = new JsonArray("d0", "b2", "target", "handoff"),
+        ["path"] = new JsonArray(alias, "b2", "target", "handoff"),
         ["message"] = "Could not resolve file for path 'HANDOFF.md'.",
     }));
 

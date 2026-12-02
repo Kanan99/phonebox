@@ -1,10 +1,12 @@
 # Work tracks widget
 
-Recent work across your GitHub repositories, grouped into sections you name (for example one per client or programme):
-per repository its last push, and per branch with commits in the last days (30 by default) the time of its newest
-commit, how far it is ahead of / behind the default branch, its last commit subject, the task ids (`RL-nn`, `DEP-nn`,
-`D-nn`, `X-nn`) in the branch name and in the branch's own commits, and (tap a branch) the first 8 lines of `HANDOFF.md`
-on that branch. Branches idle for 24 hours (adjustable) are dimmed.
+Which of your work tracks are waiting on you. A board with one column per section you name (for example one per client
+or programme) lists the branches with commits in the last days (30 by default). Each branch shows the status its
+session wrote in `HANDOFF.md` (see [Status line](#status-line)), its task ids (`RL-nn`, `DEP-nn`, `D-nn`, `X-nn`) from
+the branch name and the branch's own commits, and how long since its last real work. Tracks that are **blocked** on you
+come first in their column, are never dimmed, and are counted in **N need you** at the top. Tap a branch for its
+details: what it waits for, ahead / behind the default branch, the last commit and the first 8 lines of `HANDOFF.md`.
+Tap a column's name for all of its branches. Other branches idle for 24 hours (adjustable) are dimmed.
 
 It is meant for work done in cloud coding sessions, which never show up as local sessions: each one pushes a branch,
 so the branches are the trail. Sessions of several Claude accounts that push to the same GitHub account show together.
@@ -27,8 +29,45 @@ so the branches are the trail. Sessions of several Claude accounts that push to 
    To add a repository later, add it to its section's line and save. Repositories with recent activity that are in no
    section appear under **Other** with their full name, ready to copy (turn Other off in the widget's options).
 
-Options: **Days to show** (1–90, 30 by default), **Dim branches idle for (hours)** (24), **Show active repositories in no
-section (Other)**, **Show the first lines of HANDOFF.md**.
+Options: **Days to show** (1–90, 30 by default), **Dim branches idle for (hours; blocked tracks are never dimmed)** (24),
+**Layout** (automatic: a board when the widget is wide and has at most 4 columns, otherwise a summary with one line per
+section, then the tracks that need you, then the newest), **Show only these sections** (for example `DFC` for a widget of its own, or
+`Other`), **Show active repositories in no section (Other)**, **Show the first lines of HANDOFF.md** (the status line is
+shown either way).
+
+## Status line
+
+A session tells the widget where its track stands with a comment on **line 1** of `HANDOFF.md` on its branch. GitHub
+does not render it:
+
+```
+<!-- track: state=blocked; waiting=Proceed on plan step 3; decisions=2; at=2026-12-02T13:40Z -->
+```
+
+| Key | Meaning |
+|---|---|
+| `state` | `working`, `blocked` (waiting on you), `review` or `done`. Any other word is shown as written. Required. |
+| `waiting` | What it waits for, shown under a blocked track (cut at 120 characters). Optional. |
+| `decisions` | How many decisions are waiting, shown in the details. Optional. |
+| `at` | When the line was written, ISO 8601 in UTC. `working` older than the dim threshold shows as `working?`. Optional. |
+
+Keys are separated by `;` (so a value cannot hold one) and may come in any order. A line that cannot be read is
+ignored: the branch shows as before, with no error. The line is left out of the HANDOFF lines the widget shows.
+
+A commit that only updates the status should have a subject starting with `handoff:`. The widget then keeps showing the
+last real commit's subject and time, so a status update does not make a branch look freshly worked on.
+
+Paste this into the `CLAUDE.md` of each repository your sessions work in:
+
+```
+Before you ask me for a decision or for Proceed, and before you end any turn that leaves work waiting on me:
+make line 1 of HANDOFF.md the track status line (insert it above the first line if there is none yet, replace it if there is),
+then commit and push the branch. Values must not contain ";" or "-->":
+<!-- track: state=blocked; waiting=<what you need from me, short>; decisions=<n>; at=<UTC time, ISO 8601> -->
+Use state=working while you work, review when it is ready for my review, done when finished.
+If the commit only changes HANDOFF.md, start its subject with "handoff:" and add [skip ci].
+Keep waiting= short and free of sensitive detail: it is shown on my desk phone.
+```
 
 ## How it asks GitHub
 
@@ -38,15 +77,16 @@ Every 3 minutes, only while an enabled page has the widget, two GraphQL requests
    plus every repository a section lists (also other owners'); for each its default branch, last push, and the name and
    commit date of up to 100 branches. This finds every recent branch whatever order GitHub lists them in.
 2. **Details**, only for the branches with commits in the window (other than the default branch): ahead / behind,
-   recent commit subjects, `HANDOFF.md`. At most 20 branches per repository and 150 in all; the rest are counted as
-   "+N more branches".
+   recent commit subjects and dates, `HANDOFF.md` with its status line. The newest 50 branches per repository and 150 in
+   all are read; the repositories your sections list are read first, and the others only while a widget shows Other.
 
 - Owner, repository and branch names are sent as GraphQL variables, never pasted into the query.
 - GitHub's rate limit comes back with every answer: when fewer than a tenth of the hourly points are left, the next
   poll waits for the reset. Failed polls back off from 3 minutes to an hour and keep the last list on the phone.
 - The panel's Refresh (and `/api/refresh`) polls at once, at most every 30 seconds.
-- If GitHub's API lacks a field the details request uses (`Commit.file` for HANDOFF.md, `Ref.compare` for
-  ahead/behind), the agent asks again without it and the widget says which part is off.
+- If GitHub's API lacks a field the details request uses (`Commit.file` for HANDOFF.md and the status line,
+  `Ref.compare` for ahead/behind), the agent asks again without it and the widget says which part is off (the **!** at
+  the top lists problems: repositories GitHub did not return, lists cut at 100 branches, a failed poll).
 
 ## What reaches the phone
 
@@ -61,3 +101,9 @@ HANDOFF.md lines only while a widget shows them. Everything is drawn as plain te
 - A push straight to the default branch shows as the repository's "pushed … ago", not as a branch row.
 - A repository with more than 100 branches says so: a recent branch beyond the first 100 may be missing.
 - Archived repositories are left out unless a section lists them.
+- A blocked branch with no commit in the window is not shown: the window is chosen by commit date, before the status
+  can be read. A session that pushes its status line keeps its branch in the window.
+- A column shows what fits; the rest is behind "+N more" (with how many of them need you). Tap it for the full list.
+- A repository with more than 50 branches in the window, or past the 150 in all, has its oldest ones counted as "not
+  read": a blocked branch among them is not seen. A session that pushes its status line keeps its branch among the newest.
+- If the last 10 commits of a branch are all status commits, its "last work" is the oldest of them (the real work is older).

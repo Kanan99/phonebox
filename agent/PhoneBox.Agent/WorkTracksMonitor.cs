@@ -110,7 +110,7 @@ public sealed class WorkTracksMonitor : BackgroundService
         catch (Exception ex) when (ex is InvalidOperationException or System.Text.Json.JsonException)
         { Fail(now, configErrors, ex.Message, IsRateLimit(ex.Message)); return; }
 
-        var picks = WorkTracksQuery.Choose(found.Repos, listed, now, days);
+        var picks = WorkTracksQuery.Choose(found.Repos, listed, now, days, WorkTracks.OtherWanted(cfg));
         var rate = found.Rate;
         List<WorkTracksRepoState>? states = null;
         if (!picks.Any(p => p.Branches.Count > 0)) states = WorkTracksQuery.ParseDetails(null, picks).Repos;
@@ -131,7 +131,7 @@ public sealed class WorkTracksMonitor : BackgroundService
                 {
                     case "file" when _features.Handoff:
                         _features = _features with { Handoff = false };
-                        _featureNotes.Add("HANDOFF.md lines are off: GitHub's API has no Commit.file here");
+                        _featureNotes.Add("HANDOFF.md lines and track status are off: GitHub's API has no Commit.file here");
                         continue;
                     case "compare" when _features.Compare:
                         _features = _features with { Compare = false };
