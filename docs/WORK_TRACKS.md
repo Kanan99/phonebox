@@ -2,8 +2,8 @@
 
 Which of your work tracks are waiting on you. A board with one column per section you name (for example one per client
 or programme) lists the branches with commits in the last days (30 by default). Each branch shows the status its
-session wrote in `HANDOFF.md` (see [Status line](#status-line)), its task ids (`RL-nn`, `DEP-nn`, `D-nn`, `X-nn`) from
-the branch name and the branch's own commits, and how long since its last real work. Tracks that are **blocked** on you
+session wrote in `HANDOFF.md` (see [Status line](#status-line)), its task ids (`RL-nn`, `DEP-nn`, `D-nn`, `X-nn` by
+default, see [Task ids](#task-ids)) from the branch name and the branch's own commits, and how long since its last real work. Tracks that are **blocked** on you
 come first in their column, are never dimmed, and are counted in **N need you** at the top. Tap a branch for its
 details: what it waits for, ahead / behind the default branch, the last commit and the first 8 lines of `HANDOFF.md`.
 Tap a column's name for all of its branches. Other branches idle for 24 hours (adjustable) are dimmed.
@@ -100,6 +100,14 @@ otherwise the browser). The agent keeps only an address of exactly that form (th
 never sends the rest of the commit message to the phone. The phone app builds the address itself from the session id,
 so the button can open nothing but a claude.ai session. It needs a PhoneBox app with the `openClaudeSession` method
 (this branch's build); with an older app, or in the settings page's live preview, the button is not shown.
+
+## Task ids
+
+A task id is a prefix, a hyphen and 1 to 4 digits (`RL-14`, `DEP-3`), found in the branch name and in the subjects of
+the branch's own commits (the newest ones ahead of the default branch). It is not found inside a longer word (`XD-1` is
+no `D-1`) nor before more digits. **Task id prefixes** sets the prefixes per widget: comma-separated, each 1 to 6
+capital letters, `RL,DEP,D,X` by default; empty shows no task chips. Anything else is listed under **!** and left out.
+The agent looks for the prefixes of all widgets together; each widget shows only its own.
 
 ## Pull requests
 

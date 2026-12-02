@@ -259,7 +259,9 @@ public static class WorkTracksQuery
     /// Reads the details answer into one state per picked repository (a branch deleted since discovery is left out).
     /// PrError: GitHub's first error about a branch's pull request (the branch itself is kept, without one), null without.
     /// </summary>
-    public static (List<WorkTracksRepoState> Repos, WorkTracksRate? Rate, string? PrError) ParseDetails(string? json, IReadOnlyList<Pick> picks)
+    /// <param name="taskPrefixes">The task id prefixes to look for (the widgets' together); null: the defaults.</param>
+    public static (List<WorkTracksRepoState> Repos, WorkTracksRate? Rate, string? PrError) ParseDetails(string? json, IReadOnlyList<Pick> picks,
+        IReadOnlyCollection<string>? taskPrefixes = null)
     {
         JsonDocument? doc = json is null ? null : JsonDocument.Parse(json);
         try
@@ -282,7 +284,7 @@ public static class WorkTracksQuery
                             if (repo.TryGetProperty("b" + k, out var b) && b.ValueKind == JsonValueKind.Object
                                 && b.TryGetProperty("target", out var t) && t.ValueKind == JsonValueKind.Object
                                 && DateTimeOffset.TryParse(Str(t, "committedDate"), out var at))
-                                branches.Add(Branch(p.Branches[k], at, b, t, repo.TryGetProperty("p" + k, out var pr) ? pr : default));
+                                branches.Add(Branch(p.Branches[k], at, b, t, repo.TryGetProperty("p" + k, out var pr) ? pr : default, taskPrefixes));
                     }
                     else error ??= errorsByAlias.GetValueOrDefault("d" + i) ?? "GitHub did not return this repository's branches";
                 }
@@ -295,7 +297,8 @@ public static class WorkTracksQuery
         finally { doc?.Dispose(); }
     }
 
-    private static WorkTrack Branch(string name, DateTimeOffset at, JsonElement node, JsonElement commit, JsonElement prRef)
+    private static WorkTrack Branch(string name, DateTimeOffset at, JsonElement node, JsonElement commit, JsonElement prRef,
+        IReadOnlyCollection<string>? taskPrefixes)
     {
         int? ahead = null, behind = null;
         if (node.TryGetProperty("compare", out var c) && c.ValueKind == JsonValueKind.Object)
@@ -319,7 +322,8 @@ public static class WorkTracksQuery
             : history.Count > 0 && history[^1].At is { } oldest ? oldest.ToUnixTimeMilliseconds() : null;
         // the branch's own commits only: the newest "ahead" ones (just the tip when the comparison is unknown)
         var own = subjects.Take(Math.Clamp(ahead ?? 1, 0, HistoryDepth));
-        var tasks = WorkTracks.TaskIds(name).Concat(own.SelectMany(WorkTracks.TaskIds)).Distinct(StringComparer.Ordinal).ToList();
+        var tasks = WorkTracks.TaskIds(name, taskPrefixes).Concat(own.SelectMany(s => WorkTracks.TaskIds(s, taskPrefixes)))
+            .Distinct(StringComparer.Ordinal).ToList();
         string? handoff = null;
         if (commit.TryGetProperty("handoff", out var f) && f.ValueKind == JsonValueKind.Object
             && f.TryGetProperty("object", out var blob) && blob.ValueKind == JsonValueKind.Object

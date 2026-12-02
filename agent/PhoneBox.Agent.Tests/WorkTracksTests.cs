@@ -893,6 +893,94 @@ public sealed class WorkTracksTests : IDisposable
         Assert.Empty(WorkTracks.WidgetSections(cfg, cfg.Widgets(enabledPagesOnly: true).Single(w => w.Id == "a")).Errors);
     }
 
+    // ---------------------------------------------------------------- WT-6: task prefixes
+
+    private static (List<string> Prefixes, List<string> Errors) Prefixes(string json) =>
+        WorkTracks.ParseTaskPrefixes(json == "missing" ? null : JsonDocument.Parse(json).RootElement.Clone());
+
+    [Theory]
+    [InlineData("missing", "RL,DEP,D,X")]
+    [InlineData("null", "RL,DEP,D,X")]
+    [InlineData("\"RL, OPS  ML\"", "RL,OPS,ML")]
+    [InlineData("\"\"", "")]
+    [InlineData("\" , \"", "")]
+    [InlineData("[\"ABC\", \" DEP \"]", "ABC,DEP")]
+    [InlineData("\"RL,RL\"", "RL")]
+    [InlineData("\"RL\u00a0DEP\ufeffX\"", "RL,DEP,X")] // the phone's /[\s,]+/: no-break space, BOM
+    public void TaskPrefixesAreRead(string json, string expected)
+    {
+        var (prefixes, errors) = Prefixes(json);
+        Assert.Equal(expected, string.Join(",", prefixes));
+        Assert.Empty(errors);
+    }
+
+    [Fact]
+    public void ABadTaskPrefixIsReportedAndLeftOut()
+    {
+        var (prefixes, errors) = Prefixes("\"RL, ml, X1, TOOLONG, É, D\"");
+        Assert.Equal(["RL", "D"], prefixes);
+        Assert.Equal("Task prefixes: not 1 to 6 capital letters: ml, X1, TOOLONG, É", Assert.Single(errors));
+    }
+
+    [Fact]
+    public void TaskPrefixesAreCapped()
+    {
+        var many = string.Join(",", Enumerable.Range(0, 25).Select(i => new string((char)('A' + i), 2)));
+        var (prefixes, errors) = Prefixes("\"" + many + "\"");
+        Assert.Equal(WorkTracks.MaxTaskPrefixes, prefixes.Count);
+        Assert.Contains($"only the first {WorkTracks.MaxTaskPrefixes}", Assert.Single(errors));
+    }
+
+    [Theory]
+    [InlineData("OPS-12 and RL-3", "OPS", "OPS-12")]
+    [InlineData("OPS-12 and RL-3", "OPS,RL", "OPS-12,RL-3")]
+    [InlineData("XOPS-1 OPS-12345 OPS-7", "OPS", "OPS-7")] // not inside a word, not before a fifth digit
+    [InlineData("RL-3", "", "")]
+    public void TaskIdsFollowThePrefixes(string text, string prefixes, string expected) =>
+        Assert.Equal(expected, string.Join(",", WorkTracks.TaskIds(text, prefixes.Split(',', StringSplitOptions.RemoveEmptyEntries))));
+
+    [Fact]
+    public async Task APollFindsTheWidgetsOwnPrefixes()
+    {
+        // feat/RL-14 has the commits "RL-14: curriculum stages", "X-02 bump obs schema", "wip" ahead of main
+        var (_, monitor) = Start(["S: DevResearching/nav"], gh: Gh([]), taskPrefixes: "X");
+        await monitor.PollAsync(CancellationToken.None);
+        var b = monitor.Raw!.Repos.Single(r => r.Repo == "Kanan99/sim").Branches[0];
+        Assert.Equal(["X-02"], b.Tasks);
+    }
+
+    [Fact]
+    public async Task NewPrefixesPollAgain()
+    {
+        var (store, monitor) = Start(["S: DevResearching/nav"], gh: Gh([]), taskPrefixes: "X");
+        await monitor.PollAsync(CancellationToken.None);
+        _time.Now = Now.AddSeconds(31);
+        Assert.False(monitor.Due(woke: false));
+        var json = JsonNode.Parse(File.ReadAllText(store.Path))!;
+        json["pages"]![1]!["widgets"]![0]!["options"]!["taskPrefixes"] = "X,RL";
+        Assert.Null(store.Save(json.ToJsonString()));
+        Assert.True(monitor.Due(woke: false));
+    }
+
+    [Fact]
+    public async Task TheWidgetGetsItsPrefixesAsTheAgentReadsThem()
+    {
+        var (store, monitor) = Start(["S: DevResearching/nav"], gh: Gh([]), taskPrefixes: " X ,DEP  bad ");
+        await monitor.PollAsync(CancellationToken.None);
+        var node = JsonNode.Parse(JsonSerializer.Serialize(monitor.ForPhone(store.Get(), null, "p/t"), Web))!;
+        Assert.Equal(["X", "DEP"], node["widget"]!["taskPrefixes"]!.AsArray().Select(x => (string)x!));
+    }
+
+    [Fact]
+    public void BadPrefixesAreConfigErrorsOnTheWidget()
+    {
+        var (store, _) = Start(["S: DevResearching/nav"], taskPrefixes: "RL, rl");
+        var cfg = store.Get();
+        Assert.Contains("Task prefixes: not 1 to 6 capital letters: rl", WorkTracks.Sections(cfg).Errors);
+        var w = cfg.Widgets(enabledPagesOnly: true).Single(x => x.Type == WorkTracks.WidgetType);
+        Assert.Contains("Task prefixes: not 1 to 6 capital letters: rl", WorkTracks.WidgetSections(cfg, w).Errors);
+    }
+
     // ---------------------------------------------------------------- WT-3: alerts
 
     /// <summary>A repository state for the alert tracker; a branch's last commit is its "at" (or 0).</summary>
@@ -1329,6 +1417,9 @@ public sealed class WorkTracksTests : IDisposable
         Assert.Equal("bool", options["other"]);
         Assert.Equal("bool", options["handoff"]);
         Assert.Equal("bool", options["showClosed"]);
+        Assert.Equal("text", options["taskPrefixes"]);
+        var prefixes = entry["options"]!.AsArray().Single(o => (string?)o!["key"] == "taskPrefixes")!;
+        Assert.Equal(string.Join(",", WorkTracks.DefaultTaskPrefixes), (string?)prefixes["default"]);
     }
 
     // ---------------------------------------------------------------- fixtures
@@ -1336,11 +1427,12 @@ public sealed class WorkTracksTests : IDisposable
     private (ConfigStore Store, WorkTracksMonitor Monitor) Start(string[] sections, bool widget = true, bool pageEnabled = true,
         bool handoff = true, bool other = true, int? days = null,
         Func<IReadOnlyList<string>, CancellationToken, Task<WorkTracksMonitor.GhAnswer>>? gh = null,
-        bool alerts = true, bool alertNight = false, PushStore? push = null)
+        bool alerts = true, bool alertNight = false, PushStore? push = null, string? taskPrefixes = null)
     {
         var options = new Dictionary<string, object> { ["sections"] = sections, ["handoff"] = handoff, ["other"] = other,
             ["alerts"] = alerts, ["alertNight"] = alertNight };
         if (days is { } d) options["days"] = d;
+        if (taskPrefixes is not null) options["taskPrefixes"] = taskPrefixes;
         var json = JsonSerializer.Serialize(new
         {
             // the agent keeps one page on, so the widget's page is the second one

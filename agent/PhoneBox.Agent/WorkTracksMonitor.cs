@@ -33,6 +33,7 @@ public sealed class WorkTracksMonitor : BackgroundService
     private DateTimeOffset _lastPoll = DateTimeOffset.MinValue;
     private string _polledKey = "";
     private int _failures;
+    private List<string> _taskPrefixes = [.. WorkTracks.DefaultTaskPrefixes];
 
     public WorkTracksMonitor(ConfigStore config, PushStore push, ILogger<WorkTracksMonitor> log) : this(config, log, RunGh, TimeProvider.System, push) { }
 
@@ -76,8 +77,10 @@ public sealed class WorkTracksMonitor : BackgroundService
         return woke || Key(cfg) != _polledKey;
     }
 
+    // the task prefixes too: the ids are found by the agent, so new prefixes need a new poll
     private static string Key(AgentConfig cfg) =>
-        WorkTracks.Days(cfg) + "|" + string.Join(",", WorkTracks.Sections(cfg).Listed.Select(r => r.ToLowerInvariant()));
+        WorkTracks.Days(cfg) + "|" + string.Join(",", WorkTracks.Sections(cfg).Listed.Select(r => r.ToLowerInvariant()))
+        + "|" + string.Join(",", WorkTracks.TaskPrefixes(cfg));
 
     private sealed record Asked(string? Body, string? Failure, bool RateLimited);
 
@@ -102,6 +105,7 @@ public sealed class WorkTracksMonitor : BackgroundService
         var cfg = _config.Get();
         var (_, listed, configErrors) = WorkTracks.Sections(cfg);
         var days = WorkTracks.Days(cfg);
+        _taskPrefixes = WorkTracks.TaskPrefixes(cfg);
         var now = _time.GetUtcNow();
         _lastPoll = now;
         _polledKey = Key(cfg);
@@ -148,7 +152,7 @@ public sealed class WorkTracksMonitor : BackgroundService
             if (a2.Body is null) { Fail(now, configErrors, a2.Failure, a2.RateLimited); return; }
             try
             {
-                var (parsed, r2, pe) = WorkTracksQuery.ParseDetails(a2.Body, picks);
+                var (parsed, r2, pe) = WorkTracksQuery.ParseDetails(a2.Body, picks, _taskPrefixes);
                 states = parsed;
                 prError = pe;
                 rate = r2 ?? rate;
@@ -272,7 +276,7 @@ public sealed class WorkTracksMonitor : BackgroundService
             }
             try
             {
-                var (parsed, rate, pe) = WorkTracksQuery.ParseDetails(a.Body, [pick]);
+                var (parsed, rate, pe) = WorkTracksQuery.ParseDetails(a.Body, [pick], _taskPrefixes);
                 states.Add(parsed[0]);
                 onRate(rate);
                 prError ??= pe;
@@ -345,7 +349,8 @@ public sealed class WorkTracksMonitor : BackgroundService
         if (PanelWidgets.Find(cfg, deviceId, widgetKey, WorkTracks.WidgetType) is { } w)
         {
             var (sections, own) = WorkTracks.WidgetSections(cfg, w);
-            widget = new { sections, errors = own };
+            // its task prefixes as the agent reads them: the phone filters the ids with these, one reader for both
+            widget = new { sections, errors = own, taskPrefixes = WorkTracks.ParseTaskPrefixes(w.Opt("taskPrefixes")).Prefixes };
             errors = own;
         }
         if (_snap is not { } s) return new { enabled = true, now, snapshot = (WorkTracksSnapshot?)null, configErrors = errors, widget };

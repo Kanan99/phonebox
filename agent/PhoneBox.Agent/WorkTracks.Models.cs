@@ -84,9 +84,15 @@ public static partial class WorkTracks
     [GeneratedRegex(@"^[ \t]*Claude-Session:[ \t]*(?<url>https://claude\.ai/code/session_[A-Za-z0-9]{1,64})[ \t]*\r?$", RegexOptions.Multiline | RegexOptions.CultureInvariant)]
     private static partial Regex SessionTrailerRegex();
 
-    // RL-nn, DEP-nn, D-nn, X-nn: not inside a longer word ("XD-1", "MD-5") and not followed by more digits
-    [GeneratedRegex(@"(?<![A-Za-z0-9])(?:RL|DEP|D|X)-[0-9]{1,4}(?![0-9])")]
-    private static partial Regex TaskRegex();
+    /// <summary>The task id prefixes of a widget without the option (RL-nn, DEP-nn, D-nn, X-nn).</summary>
+    internal static readonly string[] DefaultTaskPrefixes = ["RL", "DEP", "D", "X"];
+    internal const int MaxTaskPrefixes = 20;
+
+    [GeneratedRegex(@"^[A-Z]{1,6}$")]
+    private static partial Regex TaskPrefixRegex();
+
+    // one regex per set of prefixes (the widgets' together, so a handful at most)
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Regex> TaskRegexes = new(StringComparer.Ordinal);
 
     /// <summary>"owner/name" as GitHub allows it.</summary>
     public static bool ValidRepo(string? text)
@@ -130,7 +136,14 @@ public static partial class WorkTracks
     /// The sections of every enabled widget, and the repositories they list (each once, at most <see cref="MaxListed"/>).
     /// A repository in two sections stays in the first and is reported. Errors are shown on the widget, never dropped.
     /// </summary>
-    internal static (List<WorkTracksSection> Sections, List<string> Listed, List<string> Errors) Sections(AgentConfig cfg) => Sections(RawLines(cfg));
+    internal static (List<WorkTracksSection> Sections, List<string> Listed, List<string> Errors) Sections(AgentConfig cfg)
+    {
+        var all = Sections(RawLines(cfg));
+        // the task prefix errors of every widget, each once (two widgets with the same typo say it once)
+        foreach (var e in Widgets(cfg).SelectMany(w => ParseTaskPrefixes(w.Opt("taskPrefixes")).Errors).Distinct(StringComparer.Ordinal))
+            all.Errors.Add(e);
+        return all;
+    }
 
     /// <summary>
     /// One widget's own sections, read by the same rules as all of them together, and its own errors: also a repository it
@@ -139,6 +152,7 @@ public static partial class WorkTracks
     internal static (List<WorkTracksSection> Sections, List<string> Errors) WidgetSections(AgentConfig cfg, WidgetConfig w)
     {
         var (sections, _, errors) = Sections(RawLines(w));
+        errors.AddRange(ParseTaskPrefixes(w.Opt("taskPrefixes")).Errors);
         var polled = new HashSet<string>(Sections(cfg).Listed, StringComparer.OrdinalIgnoreCase);
         foreach (var r in sections.SelectMany(s => s.Repos).Where(r => !polled.Contains(r)))
             errors.Add($"{r}: not polled, only {MaxListed} listed repositories are");
@@ -200,9 +214,70 @@ public static partial class WorkTracks
     /// <summary>An enabled widget shows the active repositories that are in none of its sections (on by default).</summary>
     internal static bool OtherWanted(AgentConfig cfg) => Widgets(cfg).Any(w => w.Bool("other") != false);
 
-    /// <summary>The task ids in a text, in order of appearance, each once.</summary>
-    public static IEnumerable<string> TaskIds(string? text) =>
-        string.IsNullOrEmpty(text) ? [] : TaskRegex().Matches(text).Select(m => m.Value).Distinct(StringComparer.Ordinal);
+    /// <summary>
+    /// A widget's task id prefixes: the option as a text ("RL, DEP D": commas or spaces) or a list; without the option the
+    /// defaults, an empty text none. Each is 1 to 6 capital letters; anything else is reported and left out. At most
+    /// <see cref="MaxTaskPrefixes"/>.
+    /// </summary>
+    public static (List<string> Prefixes, List<string> Errors) ParseTaskPrefixes(JsonElement? option)
+    {
+        IEnumerable<string> raw = option switch
+        {
+            null or { ValueKind: JsonValueKind.Null or JsonValueKind.Undefined } => DefaultTaskPrefixes,
+            // commas or any white space (the phone's /[\s,]+/: no-break spaces and a BOM too)
+            { ValueKind: JsonValueKind.String } s => SplitPrefixes(s.GetString() ?? ""),
+            { ValueKind: JsonValueKind.Array } a => a.EnumerateArray().Select(e => e.ValueKind == JsonValueKind.String ? (e.GetString() ?? "").Trim() : "?"),
+            _ => ["?"],
+        };
+        var prefixes = new List<string>();
+        var bad = new List<string>();
+        foreach (var p in raw.Where(p => p.Length > 0))
+        {
+            if (!TaskPrefixRegex().IsMatch(p)) { bad.Add(Cut(Printable(p), 12)); continue; }
+            if (!prefixes.Contains(p, StringComparer.Ordinal)) prefixes.Add(p);
+        }
+        var errors = new List<string>();
+        if (bad.Count > 0) errors.Add($"Task prefixes: not 1 to 6 capital letters: {string.Join(", ", bad.Take(5))}");
+        if (prefixes.Count > MaxTaskPrefixes)
+        {
+            errors.Add($"Task prefixes: only the first {MaxTaskPrefixes} are used");
+            prefixes = prefixes.Take(MaxTaskPrefixes).ToList();
+        }
+        return (prefixes, errors);
+    }
+
+    private static IEnumerable<string> SplitPrefixes(string text)
+    {
+        var parts = new List<string>();
+        var current = new System.Text.StringBuilder();
+        foreach (var c in text)
+        {
+            if (c == ',' || char.IsWhiteSpace(c) || c == '\uFEFF') { if (current.Length > 0) parts.Add(current.ToString()); current.Clear(); }
+            else current.Append(c);
+        }
+        if (current.Length > 0) parts.Add(current.ToString());
+        return parts;
+    }
+
+    /// <summary>The prefixes of every enabled widget together (each widget then shows only its own), sorted.</summary>
+    internal static List<string> TaskPrefixes(AgentConfig cfg) =>
+        Widgets(cfg).SelectMany(w => ParseTaskPrefixes(w.Opt("taskPrefixes")).Prefixes).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList();
+
+    /// <summary>
+    /// The task ids in a text, in order of appearance, each once: PREFIX-nnnn (1 to 4 digits) for one of
+    /// <paramref name="prefixes"/> (the defaults when null; none when empty), not inside a longer word ("XD-1" is no D-1)
+    /// and not followed by more digits.
+    /// </summary>
+    public static IEnumerable<string> TaskIds(string? text, IReadOnlyCollection<string>? prefixes = null)
+    {
+        prefixes ??= DefaultTaskPrefixes;
+        if (string.IsNullOrEmpty(text) || prefixes.Count == 0) return [];
+        // only validated prefixes ([A-Z]{1,6}) get here, so they need no escaping
+        var key = string.Join("|", prefixes.Where(p => TaskPrefixRegex().IsMatch(p)).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal));
+        if (key.Length == 0) return [];
+        var regex = TaskRegexes.GetOrAdd(key, k => new Regex($"(?<![A-Za-z0-9])(?:{k})-[0-9]{{1,4}}(?![0-9])", RegexOptions.CultureInvariant));
+        return regex.Matches(text).Select(m => m.Value).Distinct(StringComparer.Ordinal);
+    }
 
     /// <summary>
     /// A track status line, or null when the line is not one or has no state (a malformed line is ignored, never an

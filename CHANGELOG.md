@@ -27,6 +27,8 @@
   GitHub is too slow for the whole details request, each repository is asked on its own, so one slow repository no
   longer fails the poll; and each widget gets its own sections and errors from the agent (`/api/work/tracks?widget=`),
   so one widget's typo no longer shows on another.
+- Work tracks: **Task id prefixes** sets which ids become task chips (`RL,DEP,D,X` by default, each 1 to 6 capital
+  letters), per widget; a prefix that is not one is listed under **!**.
 - Home Assistant dashboard: an open dashboard no longer loads again every few minutes, nor when the phone turns upright
   or back. With a `.local` address the agent asked Windows for any address of the name, which often answered with its
   IPv6 addresses alone; the IPv4 address to try then came and went, and each change built the panel's pages again. The

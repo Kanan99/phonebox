@@ -119,6 +119,20 @@ W.worktracks = {
     const dimMs = Math.max(1, +o.dimHours || 24) * 3_600_000;
     const showOther = o.other !== false;
     const showClosed = o.showClosed === true;
+    // this widget's task id prefixes (the agent finds the ids for every widget's prefixes together; each shows its own).
+    // The agent's reading of the option when it sends one (data.widget.taskPrefixes); else the same rules here (the
+    // preview, an older agent): without the option the defaults, an empty text none, commas or white space between, list
+    // entries trimmed, only 1 to 6 capital letters (the agent reports the rest), each once, at most 20
+    const PREFIX = /^[A-Z]{1,6}$/;
+    const ownPrefixes = [...new Set((o.taskPrefixes == null ? ['RL', 'DEP', 'D', 'X']
+      : Array.isArray(o.taskPrefixes) ? o.taskPrefixes.map((p) => (typeof p === 'string' ? p.trim() : ''))
+        : String(o.taskPrefixes).split(/[\s,\uFEFF]+/)).filter((p) => PREFIX.test(p)))].slice(0, 20);
+    const prefixes = () => new Set(data && data.widget && Array.isArray(data.widget.taskPrefixes)
+      ? data.widget.taskPrefixes.filter((p) => typeof p === 'string' && PREFIX.test(p)) : ownPrefixes);
+    const tasksOf = (b) => {
+      const allowed = prefixes();
+      return (Array.isArray(b.tasks) ? b.tasks : []).filter((id) => typeof id === 'string' && allowed.has(id.slice(0, id.lastIndexOf('-'))));
+    };
     const only = String(o.only || '').split(',').map((x) => x.trim().toLowerCase()).filter(Boolean);
     const layout = ['board', 'summary'].includes(o.layout) ? o.layout : 'auto';
     let data = null, failed = false, fetchedAt = 0, lastKey = '';
@@ -223,7 +237,7 @@ W.worktracks = {
       // the pull request takes the first chip place, task ids the rest
       const pr = chips > 0 ? prOf(t) : null;
       const row = h('div', 'wt-row' + (t.blocked ? ' blocked' : '') + (!t.blocked && t.age > dimMs ? ' stale' : ''),
-        h('div', 'wt-l1', chip(t), pr ? prChip(pr, chips >= 2) : null, ...t.b.tasks.slice(0, chips - (pr ? 1 : 0)).map((x) => h('span', 'wt-chip', x)),
+        h('div', 'wt-l1', chip(t), pr ? prChip(pr, chips >= 2) : null, ...tasksOf(t.b).slice(0, chips - (pr ? 1 : 0)).map((x) => h('span', 'wt-chip', x)),
           h('span', 'wt-name', t.b.name.replace(/^(feat|fix|feature|bugfix|chore)\//, '')), h('span', 'wt-age', age)),
         h('div', 'wt-l2', l2));
       row.tabIndex = 0;
@@ -301,7 +315,7 @@ W.worktracks = {
           t.blocked ? cell('Waiting for', shortAge(t.waited)) : cell('Status written', st && st.at ? ago(st.at) : null),
           cell('Last work', ago(t.workAt)),
           cell('Ahead / behind', b.ahead == null ? null : `↑${b.ahead} ↓${b.behind}`),
-          cell('Tasks', b.tasks.join(' ') || null),
+          cell('Tasks', tasksOf(b).join(' ') || null),
           cell('Pull request', pr ? prText(pr) : null),
           cell('Last commit', b.lastCommitAt !== t.workAt ? ago(b.lastCommitAt) : null)),
         st && st.waiting ? h('p', 'wt-wait', tp('Needs from you') + ': ' + st.waiting) : null,
