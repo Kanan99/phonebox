@@ -22,11 +22,20 @@ public sealed record TrackStatus(string State, string? Waiting, int? Decisions, 
 /// are all status commits. Handoff: the first lines of HANDOFF.md without its status line, null when the branch has none
 /// (or no widget shows them). Status: that status line, sent whatever the HANDOFF option says. SessionUrl: the cloud
 /// session that made the tip commit, from its last "Claude-Session:" trailer (only a strictly matching
-/// https://claude.ai/code/session_… address; the message itself never leaves the agent).
+/// https://claude.ai/code/session_… address; the message itself never leaves the agent). Pr: the branch's most recently
+/// updated pull request, null without one (or when GitHub's API lacks the fields).
 /// </summary>
 public sealed record WorkTrack(string Name, long LastCommitAt, int? Ahead, int? Behind, string Subject,
     IReadOnlyList<string> Tasks, IReadOnlyList<string>? Handoff, TrackStatus? Status = null, long? WorkAt = null,
-    string? SessionUrl = null);
+    string? SessionUrl = null, TrackPr? Pr = null);
+
+/// <summary>
+/// The pull request whose head is a track's branch. Repo: the repository it is in (another one for a pull request from a
+/// fork). State: OPEN, MERGED or CLOSED. Review: APPROVED, CHANGES_REQUESTED or REVIEW_REQUIRED, null when GitHub gives
+/// none. Ci: the overall check state of the branch's tip commit (SUCCESS, FAILURE, ERROR, PENDING or EXPECTED), null
+/// without checks. Only these values are kept; anything else is dropped, never passed on.
+/// </summary>
+public sealed record TrackPr(string Repo, int Number, string State, bool Draft, string? Review, string? Ci);
 
 /// <summary>
 /// One repository: its default branch, last push, and its branches in the window (newest first). Hidden: branches in the

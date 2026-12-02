@@ -390,6 +390,210 @@ public sealed class WorkTracksTests : IDisposable
     public void TheDetailsRequestAsksForTheMessage() =>
         Assert.Contains("messageHeadline message", WorkTracksQuery.BuildDetails(Picks(), new()).Query);
 
+    // ---------------------------------------------------------------- WT-4: pull requests
+
+    [Fact]
+    public void DetailsAskForThePullRequestAndCiUnlessTurnedOff()
+    {
+        var (query, _) = WorkTracksQuery.BuildDetails(Picks(), new());
+        var i = SimIndex(Picks());
+        // in an alias of its own per branch, on the same ref variable as bK
+        Assert.Contains($"p1: ref(qualifiedName:$r{i}_1)", query);
+        Assert.Contains("prOpen: associatedPullRequests(first:1, states:[OPEN], orderBy:{field:UPDATED_AT, direction:DESC})", query);
+        Assert.Contains("prLast: associatedPullRequests(first:1, orderBy:{field:UPDATED_AT, direction:DESC})", query);
+        Assert.Contains("number state isDraft reviewDecision repository { nameWithOwner }", query);
+        Assert.Contains("statusCheckRollup { state }", query);
+        Assert.DoesNotMatch(@"(?s)b\d+: ref\(qualifiedName:\$r\d+_\d+\) \{ name\n(?:(?!\n    [bp]\d+:).)*associatedPullRequests", query);
+        var (bare, _) = WorkTracksQuery.BuildDetails(Picks(), new(Pr: false));
+        Assert.DoesNotContain("associatedPullRequests", bare);
+        Assert.DoesNotContain("statusCheckRollup", bare);
+        Assert.Contains("compare(", bare); // the other parts stay
+    }
+
+    [Fact]
+    public void ThePullRequestAndCiAreRead()
+    {
+        var picks = Picks();
+        var sim = WorkTracksQuery.ParseDetails(DetailsAnswer("d" + SimIndex(picks)), picks).Repos.Single(r => r.Repo == "Kanan99/sim");
+        Assert.Equal(new TrackPr("Kanan99/sim", 42, "OPEN", false, "APPROVED", "SUCCESS"), sim.Branches[0].Pr);
+        Assert.Null(sim.Branches[1].Pr); // no pull request
+    }
+
+    [Theory]
+    [InlineData("MERGED", true, "CHANGES_REQUESTED", "FAILURE", "MERGED", true, "CHANGES_REQUESTED", "FAILURE")]
+    [InlineData("CLOSED", false, "REVIEW_REQUIRED", "PENDING", "CLOSED", false, "REVIEW_REQUIRED", "PENDING")]
+    [InlineData("OPEN", false, null, null, "OPEN", false, null, null)]
+    [InlineData("OPEN", false, "SOMETHING_NEW", "WEIRD", "OPEN", false, null, null)] // unknown values are dropped
+    public void PullRequestValuesAreKeptOnlyFromGitHubsOwnSets(string state, bool draft, string? review, string? ci,
+        string eState, bool eDraft, string? eReview, string? eCi)
+    {
+        var pr = Parse(PrRef(last: PrNode(7, state, draft, review), ci: ci))!;
+        Assert.Equal((eState, eDraft, eReview, eCi), (pr.State, pr.Draft, pr.Review, pr.Ci));
+    }
+
+    [Theory]
+    [InlineData(0, "OPEN", "Kanan99/sim")]
+    [InlineData(-3, "OPEN", "Kanan99/sim")]
+    [InlineData(5, "DRAFTED", "Kanan99/sim")]
+    [InlineData(5, "OPEN", "not a repo")]
+    [InlineData(5, "OPEN", "evil.com/../x")]
+    public void AnUnusablePullRequestIsLeftOut(int number, string state, string repo) =>
+        Assert.Null(Parse(PrRef(last: PrNode(number, state, repo: repo), ci: "SUCCESS")));
+
+    [Fact]
+    public void CiWithoutAPullRequestIsNotSent() => Assert.Null(Parse(PrRef(ci: "FAILURE")));
+
+    [Fact]
+    public void AForkPullRequestKeepsItsOwnRepository() =>
+        Assert.Equal("upstream/sim", Parse(PrRef(last: PrNode(repo: "upstream/sim")))!.Repo);
+
+    [Fact]
+    public void AnOpenPullRequestWinsOverAClosedOneTouchedLater() =>
+        Assert.Equal((11, "OPEN"), Parse(PrRef(open: PrNode(11), last: PrNode(10, "CLOSED"))) is { } pr ? (pr.Number, pr.State) : default);
+
+    [Fact]
+    public void WithoutAnOpenOneTheLatestMergedOneIsKept() =>
+        Assert.Equal("MERGED", Parse(PrRef(last: PrNode(5, "MERGED")))!.State);
+
+    [Fact]
+    public void APullRequestErrorKeepsTheBranchAndIsReportedApart()
+    {
+        // associatedPullRequests is non-null in GitHub's schema: a denied read nulls its whole ref, here pK, never bK
+        var picks = Picks();
+        var alias = "d" + SimIndex(picks);
+        var json = Data(new JsonObject { [alias] = new JsonObject { ["b1"] = Detail(Now.AddHours(-1), "s"), ["p1"] = null } },
+            new JsonArray(new JsonObject
+            {
+                ["type"] = "FORBIDDEN",
+                ["path"] = new JsonArray(alias, "p1", "prOpen"),
+                ["message"] = "Resource not accessible by personal access token",
+            }));
+        var (repos, _, prError) = WorkTracksQuery.ParseDetails(json, picks);
+        var sim = repos.Single(r => r.Repo == "Kanan99/sim");
+        Assert.Null(sim.Error);
+        Assert.Null(Assert.Single(sim.Branches).Pr);
+        Assert.Equal("Resource not accessible by personal access token", prError);
+    }
+
+    [Fact]
+    public async Task APullRequestErrorBecomesANoteNotAFailure()
+    {
+        var (_, monitor) = Start(["S: DevResearching/nav"], gh: (args, _) =>
+        {
+            if (args[3].Contains("viewer")) return Task.FromResult(new WorkTracksMonitor.GhAnswer(0, DiscoveryAnswer(), ""));
+            var alias = SimAlias(args[3]);
+            var json = Data(new JsonObject { [alias] = new JsonObject { ["b1"] = Detail(Now.AddHours(-3), "s"), ["p1"] = null } },
+                new JsonArray(new JsonObject { ["path"] = new JsonArray(alias, "p1", "prOpen"), ["message"] = "Resource not accessible by integration" }));
+            return Task.FromResult(new WorkTracksMonitor.GhAnswer(1, json, ""));
+        });
+        await monitor.PollAsync(CancellationToken.None);
+        Assert.Null(monitor.Raw!.Error);
+        Assert.Contains(monitor.Raw.Notes, n => n == "Pull requests: GitHub answered Resource not accessible by integration");
+        Assert.Single(monitor.Raw.Repos.Single(r => r.Repo == "Kanan99/sim").Branches);
+    }
+
+    [Fact]
+    public void ASchemaErrorAboutHandoffIsNotMistakenForAMissingFile()
+    {
+        // a validation error's path starts at "query" and also ends in the alias "handoff": it must reach MissingField
+        var json = """{"errors":[{"path":["query","d0","b1","target","... on Commit","handoff"],"extensions":{"code":"undefinedField"},"message":"Field 'file' doesn't exist on type 'Commit'"}]}""";
+        var ex = Assert.Throws<InvalidOperationException>(() => WorkTracksQuery.ParseDetails(json, Picks()));
+        Assert.Equal("file", WorkTracksQuery.MissingField(ex.Message));
+    }
+
+    [Fact]
+    public void TheQueryGoesToGhOnStandardInput()
+    {
+        var (query, vars) = WorkTracksQuery.BuildDetails(Picks(), new());
+        var args = new List<string> { "api", "graphql", "-f", "query=" + query };
+        foreach (var v in vars) { args.Add("-f"); args.Add(v.Key + "=" + v.Value); }
+        var (list, stdin) = WorkTracksMonitor.GhCommand(args);
+        Assert.Equal(query, stdin);
+        Assert.Equal(["api", "graphql", "-F", "query=@-"], list.Take(4));
+        Assert.Single(list, a => a.StartsWith("query=", StringComparison.Ordinal)); // only "query=@-": the text is not on the line
+        Assert.Equal(args.Skip(4), list.Skip(4)); // the variables stay arguments, still -f (never read as @file)
+        // a variable that happens to start with "query=" is not taken for the query
+        Assert.Equal(["-f", "n0=query=x"], WorkTracksMonitor.GhCommand(["-f", "n0=query=x"]).Args);
+    }
+
+    [Fact]
+    public void AtTheBranchCapTheCommandLineStaysUnderWindowsLimit()
+    {
+        var now = Now;
+        var picks = Enumerable.Range(0, 3).Select(r => new WorkTracksQuery.Pick(
+            new WorkTracksQuery.RepoInfo($"SomeLongOwnerName-{r}/some-repository-name-{r}", "main", now, false, [], false, null),
+            Enumerable.Range(0, WorkTracksQuery.MaxBranchesPerRepo).Select(k => $"feat/RL-{k}-a-fairly-long-branch-name").ToList(), 0)).ToList();
+        var (query, vars) = WorkTracksQuery.BuildDetails(picks, new());
+        var args = new List<string> { "api", "graphql", "-f", "query=" + query };
+        foreach (var v in vars) { args.Add("-f"); args.Add(v.Key + "=" + v.Value); }
+        var (list, _) = WorkTracksMonitor.GhCommand(args);
+        Assert.True(query.Length > 32_767); // the reason it goes on standard input
+        Assert.True(list.Sum(a => a.Length + 3) + 260 < 32_767, "command line " + list.Sum(a => a.Length + 3));
+    }
+
+    /// <summary>The pull request ParseDetails reads from one branch's pull request alias (sim's feat/RL-14, p1).</summary>
+    private static TrackPr? Parse(JsonObject prRef)
+    {
+        var picks = Picks();
+        var alias = "d" + SimIndex(picks);
+        var json = Data(new JsonObject { [alias] = new JsonObject { ["b1"] = Detail(Now.AddHours(-1), "s"), ["p1"] = prRef } });
+        var (repos, _, prError) = WorkTracksQuery.ParseDetails(json, picks);
+        Assert.Null(prError);
+        return repos.Single(r => r.Repo == "Kanan99/sim").Branches.Single().Pr;
+    }
+
+    [Fact]
+    public async Task WithoutPullRequestFieldsTheDetailsAreAskedAgainWithoutThem()
+    {
+        var queries = new List<string>();
+        var details = 0;
+        var (_, monitor) = Start(["S: DevResearching/nav"], gh: (args, _) =>
+        {
+            queries.Add(args[3]);
+            if (args[3].Contains("viewer")) return Task.FromResult(new WorkTracksMonitor.GhAnswer(0, DiscoveryAnswer(), ""));
+            return Task.FromResult(++details == 1
+                ? new WorkTracksMonitor.GhAnswer(1, """{"errors":[{"message":"Field 'associatedPullRequests' doesn't exist on type 'Ref'"}]}""", "")
+                : new WorkTracksMonitor.GhAnswer(0, DetailsAnswer(SimAlias(args[3])), ""));
+        });
+        await monitor.PollAsync(CancellationToken.None);
+        Assert.Equal(3, queries.Count);
+        Assert.DoesNotContain("associatedPullRequests", queries[2]);
+        Assert.DoesNotContain("statusCheckRollup", queries[2]);
+        Assert.Contains("HANDOFF", queries[2]);
+        Assert.Contains(monitor.Raw!.Notes, n => n.Contains("Pull requests and CI are off"));
+        Assert.Null(monitor.Raw.Error);
+    }
+
+    [Fact]
+    public async Task EveryPartCanBeDroppedInOnePoll()
+    {
+        var errors = new Queue<string>(["Field 'file' doesn't exist on type 'Commit'", "Field 'compare' doesn't exist on type 'Ref'",
+            "Field 'statusCheckRollup' doesn't exist on type 'Commit'"]);
+        var queries = new List<string>();
+        var (_, monitor) = Start(["S: DevResearching/nav"], gh: (args, _) =>
+        {
+            queries.Add(args[3]);
+            if (args[3].Contains("viewer")) return Task.FromResult(new WorkTracksMonitor.GhAnswer(0, DiscoveryAnswer(), ""));
+            return Task.FromResult(errors.Count > 0
+                ? new WorkTracksMonitor.GhAnswer(1, new JsonObject { ["errors"] = new JsonArray(new JsonObject { ["message"] = errors.Dequeue() }) }.ToJsonString(), "")
+                : new WorkTracksMonitor.GhAnswer(0, DetailsAnswer(SimAlias(args[3])), ""));
+        });
+        await monitor.PollAsync(CancellationToken.None);
+        Assert.Equal(5, queries.Count); // discovery, then the details four times
+        Assert.Null(monitor.Raw!.Error);
+        Assert.Equal(3, monitor.Raw.Notes.Count);
+    }
+
+    [Fact]
+    public async Task ThePullRequestReachesThePhoneInCamelCase()
+    {
+        var (store, monitor) = Start(["S: DevResearching/nav"], gh: Gh([]));
+        await monitor.PollAsync(CancellationToken.None);
+        var text = JsonSerializer.Serialize(monitor.ForPhone(store.Get()), Web);
+        Assert.Contains("\"pr\":{\"repo\":\"Kanan99/sim\",\"number\":42,\"state\":\"OPEN\",\"draft\":false,\"review\":\"APPROVED\",\"ci\":\"SUCCESS\"}", text);
+        Assert.Contains("\"pr\":null", text);
+    }
+
     // ---------------------------------------------------------------- WT-3: alerts
 
     /// <summary>A repository state for the alert tracker; a branch's last commit is its "at" (or 0).</summary>
@@ -603,7 +807,7 @@ public sealed class WorkTracksTests : IDisposable
     public void DetailsAreReadWithAheadBehindSwapped()
     {
         var picks = Picks();
-        var (repos, rate) = WorkTracksQuery.ParseDetails(DetailsAnswer("d" + SimIndex(picks)), picks);
+        var (repos, rate, _) = WorkTracksQuery.ParseDetails(DetailsAnswer("d" + SimIndex(picks)), picks);
         var sim = repos.Single(r => r.Repo == "Kanan99/sim");
         Assert.Null(sim.Error);
         Assert.True(sim.More);
@@ -634,7 +838,7 @@ public sealed class WorkTracksTests : IDisposable
     [Fact]
     public void WithoutDetailsEveryPickStillShows()
     {
-        var (repos, rate) = WorkTracksQuery.ParseDetails(null, Picks());
+        var (repos, rate, _) = WorkTracksQuery.ParseDetails(null, Picks());
         Assert.Equal(2, repos.Count);
         Assert.All(repos, r => Assert.Empty(r.Branches));
         Assert.Null(rate);
@@ -651,6 +855,15 @@ public sealed class WorkTracksTests : IDisposable
     [Theory]
     [InlineData("Field 'file' doesn't exist on type 'Commit'", "file")]
     [InlineData("Field 'compare' doesn't exist on type 'Ref'", "compare")]
+    [InlineData("Field 'associatedPullRequests' doesn't exist on type 'Ref'", "pr")]
+    [InlineData("Field 'statusCheckRollup' doesn't exist on type 'Commit'", "pr")]
+    [InlineData("Field 'reviewDecision' doesn't exist on type 'PullRequest'", "pr")]
+    [InlineData("Field 'isDraft' doesn't exist on type 'PullRequest'", "pr")]
+    [InlineData("Field 'associatedPullRequests' doesn't accept argument 'orderBy'", "pr")]
+    [InlineData("Field 'associatedPullRequests' doesn't accept argument 'states'", "pr")]
+    [InlineData("Field 'prOpen' doesn't accept argument 'states'", "pr")] // GitHub names the alias, not the field
+    [InlineData("Field 'prLast' doesn't accept argument 'orderBy'", "pr")]
+    [InlineData("Argument 'states' on Field 'prOpen' has an invalid value (OPEN). Expected type '[PullRequestState!]'.", "pr")]
     [InlineData("Field 'history' doesn't exist on type 'Commit'", null)]
     [InlineData("Could not resolve to a Repository", null)]
     public void MissingFieldsAreRecognised(string message, string? field) => Assert.Equal(field, WorkTracksQuery.MissingField(message));
@@ -816,6 +1029,7 @@ public sealed class WorkTracksTests : IDisposable
         Assert.Equal("number", options["dimHours"]);
         Assert.Equal("bool", options["other"]);
         Assert.Equal("bool", options["handoff"]);
+        Assert.Equal("bool", options["showClosed"]);
     }
 
     // ---------------------------------------------------------------- fixtures
@@ -937,6 +1151,24 @@ public sealed class WorkTracksTests : IDisposable
             },
         };
 
+    /// <summary>A branch's pull request alias (pK): its latest open pull request, its latest of any state, its tip's CI.</summary>
+    private static JsonObject PrRef(JsonObject? open = null, JsonObject? last = null, string? ci = null) => new()
+    {
+        ["prOpen"] = new JsonObject { ["nodes"] = open is null ? new JsonArray() : new JsonArray(open) },
+        ["prLast"] = new JsonObject { ["nodes"] = last is null ? new JsonArray() : new JsonArray(last) },
+        ["target"] = new JsonObject { ["statusCheckRollup"] = ci is null ? null : new JsonObject { ["state"] = ci } },
+    };
+
+    private static JsonObject PrNode(int number = 42, string state = "OPEN", bool draft = false, string? review = "APPROVED",
+        string repo = "Kanan99/sim") => new()
+        {
+            ["number"] = number,
+            ["state"] = state,
+            ["isDraft"] = draft,
+            ["reviewDecision"] = review,
+            ["repository"] = new JsonObject { ["nameWithOwner"] = repo },
+        };
+
     /// <summary>The alias the details request gives sim (the only picked repository with branches in these fixtures).</summary>
     private static string SimAlias(string query) => System.Text.RegularExpressions.Regex.Match(query, @"(d\d+): repository").Groups[1].Value;
 
@@ -953,6 +1185,8 @@ public sealed class WorkTracksTests : IDisposable
                 message: "RL-14: curriculum stages\n\ninternal note: GPU box credentials rotated\n\nClaude-Session: https://claude.ai/code/session_017tjsPvg9zgpayqUjXXYrgc",
                 history: ["RL-14: curriculum stages", "X-02 bump obs schema", "wip", "D-9 on main"],
                 handoff: $"<!-- track: state={b1State}; waiting=Proceed on plan step 3; decisions=1 -->\n# HANDOFF\n\nNext: eval vs. SITL baseline\n"),
+            ["p1"] = PrRef(PrNode(), PrNode(), "SUCCESS"),
+            ["p2"] = PrRef(),
             ["b2"] = Detail(Now.AddDays(-5), "DEP-03 retry param fetch", aheadBy: 6, behindBy: 2,
                 handoff: b2State is null ? null : $"<!-- track: state={b2State}; waiting=Which retry limit? -->\nretry"),
         },

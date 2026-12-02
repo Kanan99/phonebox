@@ -7,7 +7,8 @@ import { every } from './helpers.js';
 // from /api/work/tracks and lays it out as a board: one column per section ("DFC: owner/a, owner/b"), the active
 // repositories in no section under Other. A session marks its branch with a status line on line 1 of HANDOFF.md
 // (docs/WORK_TRACKS.md); blocked tracks come first, are never dimmed, and are counted in "need you". A row opens its
-// details (HANDOFF lines, ahead/behind, tasks); a column header opens the whole column. Everything is drawn with
+// details (HANDOFF lines, ahead/behind, tasks, pull request); a column header opens the whole column. A branch's pull
+// request shows as "#123 ✓" (the glyph is its CI, as in the GitHub widget; the review as a word); a tap on it opens it. Everything is drawn with
 // textContent (h): names, subjects, waiting text and HANDOFF lines stay literal text.
 
 const DAY = 86_400_000;
@@ -20,6 +21,10 @@ const rank = (state) => (Object.prototype.hasOwnProperty.call(ORDER, state) ? OR
 const stateClass = (state) => (Object.prototype.hasOwnProperty.call(ORDER, state) ? state : 'other');
 // the id of a session address the agent sent; checked again here, and the app builds the address itself from it
 const SESSION = /^https:\/\/claude\.ai\/code\/session_([A-Za-z0-9]{1,64})$/;
+// pull request: the CI glyph of the tip commit (prRow's set) and the review as a word; only these become text or a class
+const CI_GLYPH = { SUCCESS: '✓', FAILURE: '✗', ERROR: '✗', PENDING: '●', EXPECTED: '●' };
+const REVIEW = { APPROVED: ['approved', 'approved'], CHANGES_REQUESTED: ['changes', 'changes'], REVIEW_REQUIRED: [null, 'review required'] };
+const own = (map, key) => (Object.prototype.hasOwnProperty.call(map, key) ? map[key] : null);
 let styled = false;
 
 function addStyle() {
@@ -51,6 +56,11 @@ function addStyle() {
 .wt-chip.review { background: rgba(96,165,250,.18); color: #93c5fd; }
 .wt-chip.working { background: rgba(245,158,11,.18); color: #fcd34d; }
 .wt-chip.done, .wt-chip.unsure, .wt-chip.other { background: rgba(156,163,175,.16); color: #9ca3af; }
+.wt-chip.wt-pr { background: rgba(148,163,184,.12); color: #e2e8f0; font-weight: 600; }
+.wt-chip.wt-pr.approved { color: #86efac; }
+.wt-chip.wt-pr.changes { color: #fca5a5; }
+.wt-chip.wt-pr.draft, .wt-chip.wt-pr.closed { opacity: .65; }
+.wt-chip.wt-pr.link { cursor: pointer; }
 .wt-more, .wt-quiet { padding: 2px 4px; color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .wt-more { cursor: pointer; }
 .wt-sum { display: flex; flex-direction: column; gap: 2px; min-height: 0; overflow: hidden; }
@@ -105,6 +115,7 @@ W.worktracks = {
     const days = Math.min(90, Math.max(1, +o.days || 30));
     const dimMs = Math.max(1, +o.dimHours || 24) * 3_600_000;
     const showOther = o.other !== false;
+    const showClosed = o.showClosed === true;
     const only = String(o.only || '').split(',').map((x) => x.trim().toLowerCase()).filter(Boolean);
     const layout = ['board', 'summary'].includes(o.layout) ? o.layout : 'auto';
     let data = null, failed = false, fetchedAt = 0, lastKey = '';
@@ -172,12 +183,38 @@ W.worktracks = {
 
     // ---------------------------------------------------------------- pieces
     const chip = (t) => (t.state ? h('span', 'wt-chip ' + (t.unsure ? 'unsure' : stateClass(t.state)), t.unsure ? 'working?' : t.state) : null);
+    // the branch's pull request, unless it is merged or closed and the widget hides those (the default)
+    const prOf = (t) => {
+      const p = t.b.pr;
+      if (!p || !(p.number > 0) || !REPO.test(p.repo || '')) return null;
+      return p.state === 'OPEN' || showClosed ? p : null;
+    };
+    // opens it on the phone: only in the app (not the settings preview); the app builds the address from repo and number
+    const canOpenPr = () => !!(bridge && bridge.openGitHubPullRequest && !PREVIEW);
+    const openPr = (p) => { haptic(); bridge.openGitHubPullRequest(p.repo, p.number); };
+    const prChip = (p, wide) => {
+      const review = own(REVIEW, p.review), glyph = own(CI_GLYPH, p.ci);
+      const word = wide && review ? review[0] : null;
+      const text = '#' + p.number + (glyph ? ' ' + glyph : '') + (word ? ' ' + word : '');
+      const x = h('span', 'wt-chip wt-pr' + (review && review[0] ? ' ' + review[0] : '')
+        + (p.draft ? ' draft' : '') + (p.state !== 'OPEN' ? ' closed' : ''), text);
+      if (canOpenPr()) {
+        x.classList.add('link');
+        // the row's own tap opens the details: the chip's tap is the pull request's alone
+        x.addEventListener('click', (e) => { e.stopPropagation(); openPr(p); });
+      }
+      return x;
+    };
+    const prText = (p) => ['#' + p.number, p.state.toLowerCase(), p.draft ? 'draft' : null,
+      own(CI_GLYPH, p.ci) ? 'CI ' + own(CI_GLYPH, p.ci) : null, own(REVIEW, p.review) ? own(REVIEW, p.review)[1] : null].filter(Boolean).join(' · ');
     const rowEl = (t, onOpen, chips = 2) => {
       const l2 = t.repo + ' · ' + (t.blocked ? (t.b.status.waiting || tp('waiting on you')) : t.b.subject);
       // in a narrow column the red "blocked" chip already says what the age means
       const age = t.blocked && chips > 0 ? tpv('waiting {age}', { age: shortAge(t.waited) }) : shortAge(t.blocked ? t.waited : t.age);
+      // the pull request takes the first chip place, task ids the rest
+      const pr = chips > 0 ? prOf(t) : null;
       const row = h('div', 'wt-row' + (t.blocked ? ' blocked' : '') + (!t.blocked && t.age > dimMs ? ' stale' : ''),
-        h('div', 'wt-l1', chip(t), ...t.b.tasks.slice(0, chips).map((x) => h('span', 'wt-chip', x)),
+        h('div', 'wt-l1', chip(t), pr ? prChip(pr, chips >= 2) : null, ...t.b.tasks.slice(0, chips - (pr ? 1 : 0)).map((x) => h('span', 'wt-chip', x)),
           h('span', 'wt-name', t.b.name.replace(/^(feat|fix|feature|bugfix|chore)\//, '')), h('span', 'wt-age', age)),
         h('div', 'wt-l2', l2));
       row.tabIndex = 0;
@@ -226,6 +263,12 @@ W.worktracks = {
       button.addEventListener('click', () => { haptic(); bridge.openClaudeSession(id[1]); });
       return button;
     };
+    const prButton = (p) => {
+      if (!p || !canOpenPr()) return null;
+      const button = h('button', 'wt-open', icon('external-link'), tp('Open pull request'));
+      button.addEventListener('click', () => openPr(p));
+      return button;
+    };
     const cell = (label, value) => (value == null || value === '' ? null : h('div', 'session-cell', h('span', null, tp(label)), h('strong', null, String(value))));
     const navButton = (text, label, fn) => { const x = h('button', null, text); x.setAttribute('aria-label', tp(label)); x.addEventListener('click', fn); return x; };
 
@@ -236,7 +279,7 @@ W.worktracks = {
       const back = h('button', 'session-close', '‹ ' + (col ? col.name : tp('Work tracks')));
       back.addEventListener('click', () => openColumn(colId));
       if (i < 0) return [h('div', 'session-panel-head', back, close), h('p', 'wt-subject', tp('This branch is no longer in the list'))];
-      const t = list[i], b = t.b, st = b.status;
+      const t = list[i], b = t.b, st = b.status, pr = prOf(t);
       const step = (d) => openTrack(colId, keyOf(list[(i + d + list.length) % list.length]));
       const nav = list.length > 1 ? h('span', 'wt-nav', navButton('‹', 'Previous', () => step(-1)), h('span', null, `${i + 1}/${list.length}`), navButton('›', 'Next', () => step(1))) : null;
       const ago = (ms) => shortAge(Math.max(0, m.now - ms)) + ' ' + tp('ago');
@@ -250,9 +293,11 @@ W.worktracks = {
           cell('Last work', ago(t.workAt)),
           cell('Ahead / behind', b.ahead == null ? null : `↑${b.ahead} ↓${b.behind}`),
           cell('Tasks', b.tasks.join(' ') || null),
+          cell('Pull request', pr ? prText(pr) : null),
           cell('Last commit', b.lastCommitAt !== t.workAt ? ago(b.lastCommitAt) : null)),
         st && st.waiting ? h('p', 'wt-wait', tp('Needs from you') + ': ' + st.waiting) : null,
         openSession(b),
+        prButton(pr),
         h('p', 'wt-subject', b.subject),
         h('div', 'wt-handoff', b.handoff == null ? tp('No HANDOFF.md on this branch (or its lines are turned off)')
           : b.handoff.length ? b.handoff.join('\n') : st ? tp('HANDOFF.md has only its status line') : tp('HANDOFF.md is empty')),
@@ -360,7 +405,9 @@ W.worktracks = {
       // a section line is 36 px + 1 px border + 2 px gap, a track 46 px + 2 px gap
       const room = Math.max(0, Math.floor((box.clientHeight - 18 - 34 - m.cols.length * 39) / (ROW_H + 2)));
       const picks = m.cols.flatMap((c) => c.tracks.map((t) => ({ c, t }))).sort((a, b) => compare(a.t, b.t)).slice(0, room);
-      const chips = box.clientWidth >= 420 ? 2 : 1;
+      // the board's rule: no chips where the branch name would have no room
+      const w = box.clientWidth - 24;
+      const chips = w >= 420 ? 2 : w >= 220 ? 1 : 0;
       for (const { c, t } of picks) out.append(rowEl(t, () => openTrack(c.id, keyOf(t)), chips));
       return out;
     };

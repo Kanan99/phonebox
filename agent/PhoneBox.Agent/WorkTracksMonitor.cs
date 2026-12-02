@@ -117,16 +117,19 @@ public sealed class WorkTracksMonitor : BackgroundService
         var picks = WorkTracksQuery.Choose(found.Repos, listed, now, days, WorkTracks.OtherWanted(cfg));
         var rate = found.Rate;
         List<WorkTracksRepoState>? states = null;
+        string? prError = null;
         if (!picks.Any(p => p.Branches.Count > 0)) states = WorkTracksQuery.ParseDetails(null, picks).Repos;
-        for (var attempt = 0; states is null && attempt < 3; attempt++)
+        // one more attempt than there are parts to drop: GitHub names one missing field per answer
+        for (var attempt = 0; states is null && attempt < 4; attempt++)
         {
             var (q2, v2) = WorkTracksQuery.BuildDetails(picks, _features);
             var a2 = await Ask(q2, v2, ct);
             if (a2.Body is null) { Fail(now, configErrors, a2.Failure, a2.RateLimited); return; }
             try
             {
-                var (parsed, r2) = WorkTracksQuery.ParseDetails(a2.Body, picks);
+                var (parsed, r2, pe) = WorkTracksQuery.ParseDetails(a2.Body, picks);
                 states = parsed;
+                prError = pe;
                 rate = r2 ?? rate;
             }
             catch (Exception ex) when (ex is InvalidOperationException or System.Text.Json.JsonException)
@@ -141,6 +144,10 @@ public sealed class WorkTracksMonitor : BackgroundService
                         _features = _features with { Compare = false };
                         _featureNotes.Add("Ahead / behind is off: GitHub's API has no Ref.compare here");
                         continue;
+                    case "pr" when _features.Pr:
+                        _features = _features with { Pr = false };
+                        _featureNotes.Add("Pull requests and CI are off: GitHub's API here lacks a field they need");
+                        continue;
                 }
                 Fail(now, configErrors, ex.Message, IsRateLimit(ex.Message));
                 return;
@@ -148,7 +155,10 @@ public sealed class WorkTracksMonitor : BackgroundService
         }
         if (states is null) { Fail(now, configErrors, "GitHub request failed", false); return; }
         _failures = 0;
-        _snap = new(states, configErrors, [.. _featureNotes], now.ToUnixTimeMilliseconds(), null, rate, found.Viewer, days);
+        // a pull request GitHub would not give (most often a token without pull request access): the branches stay, said once
+        List<string> notes = [.. _featureNotes];
+        if (prError is not null) notes.Add("Pull requests: GitHub answered " + WorkTracks.Cut(prError, 160));
+        _snap = new(states, configErrors, notes, now.ToUnixTimeMilliseconds(), null, rate, found.Viewer, days);
         _nextPoll = NextAfterSuccess(now, rate);
         Alert(cfg, _alerts.Observe(states, now.ToUnixTimeMilliseconds()));
     }
@@ -226,9 +236,33 @@ public sealed class WorkTracksMonitor : BackgroundService
     private static async Task<GhAnswer> RunGh(IReadOnlyList<string> args, CancellationToken ct)
     {
         var gh = ToolProcess.Find("gh") ?? throw new InvalidOperationException("Install and sign in to the GitHub CLI (gh) on this computer");
+        var (list, stdin) = GhCommand(args);
         var psi = new ProcessStartInfo(gh);
-        foreach (var a in args) psi.ArgumentList.Add(a);
-        var r = await ToolProcess.RunAsync(psi, TimeSpan.FromSeconds(30), ct);
+        foreach (var a in list) psi.ArgumentList.Add(a);
+        var r = await ToolProcess.RunAsync(psi, TimeSpan.FromSeconds(30), ct, stdin);
         return new(r.ExitCode, r.Output, r.Error);
+    }
+
+    /// <summary>
+    /// The gh command line with the query moved to standard input ("-F query=@-"): a details query of 150 branches is
+    /// over 100,000 characters, past Windows' 32,767-character command line. The variables stay arguments.
+    /// </summary>
+    internal static (List<string> Args, string? Stdin) GhCommand(IReadOnlyList<string> args)
+    {
+        var list = new List<string>(args.Count);
+        string? stdin = null;
+        for (var i = 0; i < args.Count; i++)
+        {
+            if (stdin is null && args[i] == "-f" && i + 1 < args.Count && args[i + 1].StartsWith("query=", StringComparison.Ordinal))
+            {
+                stdin = args[i + 1]["query=".Length..];
+                list.Add("-F");
+                list.Add("query=@-");
+                i++;
+                continue;
+            }
+            list.Add(args[i]);
+        }
+        return (list, stdin);
     }
 }

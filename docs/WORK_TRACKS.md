@@ -101,6 +101,24 @@ never sends the rest of the commit message to the phone. The phone app builds th
 so the button can open nothing but a claude.ai session. It needs a PhoneBox app with the `openClaudeSession` method
 (this branch's build); with an older app, or in the settings page's live preview, the button is not shown.
 
+## Pull requests
+
+A branch with a pull request (its open one updated most recently, else its latest of any state) shows it as a chip on its row:
+`#123 ✓`. The glyph is the CI state of the branch's latest commit, as in the GitHub widget: ✓ passed, ✗ failed, ● running,
+none without checks. On a wide row the review follows as a word, **approved** (green) or **changes** (red); a draft is
+dimmed. The chip takes the first chip place, before the task ids, and is left out where a column is too narrow for
+chips. The track's details list it in full (`#123 · open · draft · CI ✓ · review required`) with an **Open pull
+request** button.
+
+- A tap on the chip, or the button, opens the pull request on the phone (GitHub app or browser) through the app's
+  existing `openGitHubPullRequest` method, which builds the github.com address itself from the repository and number.
+  Not in the settings page's live preview.
+- Merged and closed pull requests are hidden (a merged branch that is still in the window shows no chip) unless
+  **Show merged and closed pull requests** is on.
+- A pull request from a fork opens in the repository it was opened in, not the fork's.
+- `gh` must be allowed to read pull requests (a fine-grained token needs **Pull requests: read**). Without it the
+  branches still show, without chips, and the **!** list says what GitHub answered.
+
 ## How it asks GitHub
 
 Every 3 minutes, only while an enabled page has the widget, two GraphQL requests through `gh api graphql`:
@@ -110,15 +128,17 @@ Every 3 minutes, only while an enabled page has the widget, two GraphQL requests
    commit date of up to 100 branches. This finds every recent branch whatever order GitHub lists them in.
 2. **Details**, only for the branches with commits in the window (other than the default branch): ahead / behind,
    recent commit subjects and dates, the latest commit's message (for the session link), `HANDOFF.md` with its status
-   line. The newest 50 branches per repository and 150 in
+   line, the latest pull request (number, state, draft, review) and the latest commit's overall CI state. The newest 50 branches per repository and 150 in
    all are read; the repositories your sections list are read first, and the others only while a widget shows Other.
 
-- Owner, repository and branch names are sent as GraphQL variables, never pasted into the query.
+- Owner, repository and branch names are sent as GraphQL variables, never pasted into the query. The query itself goes
+  to `gh` on standard input (`-F query=@-`), not on its command line, which Windows caps at 32,767 characters.
 - GitHub's rate limit comes back with every answer: when fewer than a tenth of the hourly points are left, the next
   poll waits for the reset. Failed polls back off from 3 minutes to an hour and keep the last list on the phone.
 - The panel's Refresh (and `/api/refresh`) polls at once, at most every 30 seconds.
 - If GitHub's API lacks a field the details request uses (`Commit.file` for HANDOFF.md and the status line,
-  `Ref.compare` for ahead/behind), the agent asks again without it and the widget says which part is off (the **!** at
+  `Ref.compare` for ahead/behind, `Ref.associatedPullRequests` / `Commit.statusCheckRollup` for pull requests and CI,
+  or one of their arguments), the agent asks again without it and the widget says which part is off (the **!** at
   the top lists problems: repositories GitHub did not return, lists cut at 100 branches, a failed poll).
 
 ## What reaches the phone
@@ -143,4 +163,7 @@ HANDOFF.md lines only while a widget shows them. Everything is drawn as plain te
   squash merge's body counts too); it is checked to be a claude.ai session address, not that it is your session.
 - The session link comes from the branch's latest commit only. A commit made by hand (or a merge commit) on top hides
   it until the session commits again. Sessions told not to add attribution trailers leave no link.
+- A branch shows one pull request: the open one updated most recently, else the latest merged or closed one. CI is the overall state of the branch's latest commit, not
+  each check, and is shown only with a pull request.
+- Pull request states, reviews and CI states outside GitHub's own values are dropped, never shown.
 - If the last 10 commits of a branch are all status commits, its "last work" is the oldest of them (the real work is older).

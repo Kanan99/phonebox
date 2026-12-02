@@ -9,7 +9,8 @@ namespace PhoneBox.Agent;
 /// <item>Discovery: the signed-in account's repositories (its own and its organisations'), newest push first, plus every
 /// repository a widget lists; for each, its default branch, last push, and the name and date of up to 100 branches. Cheap,
 /// and it does not depend on GitHub's branch order (which ignores commit dates for branches).</item>
-/// <item>Details, only for the branches with commits in the window: ahead / behind, recent commit subjects, HANDOFF.md.</item>
+/// <item>Details, only for the branches with commits in the window: ahead / behind, recent commit subjects, HANDOFF.md,
+/// the branch's latest pull request and its tip's CI state.</item>
 /// </list>
 /// Owners, names and branches travel as GraphQL variables: the query text holds only aliases and variable names.
 /// </summary>
@@ -21,8 +22,17 @@ public static class WorkTracksQuery
     internal const int MaxBranches = 150;
     internal const int HistoryDepth = 10;
 
-    /// <summary>Compare: ahead / behind per branch (Ref.compare). Handoff: HANDOFF.md per branch (Commit.file).</summary>
-    public sealed record Features(bool Compare = true, bool Handoff = true);
+    /// <summary>
+    /// Compare: ahead / behind per branch (Ref.compare). Handoff: HANDOFF.md per branch (Commit.file). Pr: the branch's
+    /// latest pull request (Ref.associatedPullRequests) and its tip's CI state (Commit.statusCheckRollup).
+    /// </summary>
+    public sealed record Features(bool Compare = true, bool Handoff = true, bool Pr = true);
+
+    private const string PrOrder = "orderBy:{field:UPDATED_AT, direction:DESC}";
+    private const string PrFields = "number state isDraft reviewDecision repository { nameWithOwner }";
+    private static readonly HashSet<string> PrStates = new(StringComparer.Ordinal) { "OPEN", "MERGED", "CLOSED" };
+    private static readonly HashSet<string> Reviews = new(StringComparer.Ordinal) { "APPROVED", "CHANGES_REQUESTED", "REVIEW_REQUIRED" };
+    private static readonly HashSet<string> CiStates = new(StringComparer.Ordinal) { "SUCCESS", "FAILURE", "ERROR", "PENDING", "EXPECTED" };
 
     /// <summary>A repository as discovery saw it; Branches: (name, tip commit date) of every listed branch.</summary>
     public sealed record RepoInfo(string Repo, string? Main, DateTimeOffset? PushedAt, bool Archived,
@@ -63,7 +73,7 @@ public static class WorkTracksQuery
     public static Discovery ParseDiscovery(string json, IReadOnlyList<string> listed)
     {
         using var doc = JsonDocument.Parse(json);
-        var (data, errorsByAlias) = Read(doc.RootElement);
+        var (data, errorsByAlias, _) = Read(doc.RootElement);
         var repos = new Dictionary<string, RepoInfo>(StringComparer.OrdinalIgnoreCase);
         string? viewer = null;
         if (data.TryGetProperty("viewer", out var v) && v.ValueKind == JsonValueKind.Object)
@@ -155,21 +165,34 @@ public static class WorkTracksQuery
                 body.Append($"        history(first:{HistoryDepth}) {{ nodes {{ messageHeadline committedDate }} }}\n");
                 if (f.Handoff) body.Append("        handoff: file(path:\"HANDOFF.md\") { object { ... on Blob { text isBinary } } }\n");
                 body.Append("      } } }\n");
+                // the pull request under an alias of its own: associatedPullRequests is never null in GitHub's schema, so
+                // an error there (a token without pull request access) nulls the ref around it, and that must not be bK
+                if (f.Pr)
+                {
+                    body.Append($"    p{k}: ref(qualifiedName:$r{i}_{k}) {{\n");
+                    body.Append($"      prOpen: associatedPullRequests(first:1, states:[OPEN], {PrOrder}) {{ nodes {{ {PrFields} }} }}\n");
+                    body.Append($"      prLast: associatedPullRequests(first:1, {PrOrder}) {{ nodes {{ {PrFields} }} }}\n");
+                    body.Append("      target { ... on Commit { statusCheckRollup { state } } } }\n");
+                }
             }
             body.Append("  }\n");
         }
         return ($"query({string.Join(", ", decl)}) {{\n  rateLimit {{ limit cost remaining resetAt }}\n{body}}}", vars);
     }
 
-    /// <summary>Reads the details answer into one state per picked repository (a branch deleted since discovery is left out).</summary>
-    public static (List<WorkTracksRepoState> Repos, WorkTracksRate? Rate) ParseDetails(string? json, IReadOnlyList<Pick> picks)
+    /// <summary>
+    /// Reads the details answer into one state per picked repository (a branch deleted since discovery is left out).
+    /// PrError: GitHub's first error about a branch's pull request (the branch itself is kept, without one), null without.
+    /// </summary>
+    public static (List<WorkTracksRepoState> Repos, WorkTracksRate? Rate, string? PrError) ParseDetails(string? json, IReadOnlyList<Pick> picks)
     {
         JsonDocument? doc = json is null ? null : JsonDocument.Parse(json);
         try
         {
             JsonElement data = default;
             var errorsByAlias = new Dictionary<string, string>();
-            if (doc is not null) (data, errorsByAlias) = Read(doc.RootElement);
+            string? prError = null;
+            if (doc is not null) (data, errorsByAlias, prError) = Read(doc.RootElement);
             var states = new List<WorkTracksRepoState>();
             for (var i = 0; i < picks.Count; i++)
             {
@@ -184,19 +207,19 @@ public static class WorkTracksQuery
                             if (repo.TryGetProperty("b" + k, out var b) && b.ValueKind == JsonValueKind.Object
                                 && b.TryGetProperty("target", out var t) && t.ValueKind == JsonValueKind.Object
                                 && DateTimeOffset.TryParse(Str(t, "committedDate"), out var at))
-                                branches.Add(Branch(p.Branches[k], at, b, t));
+                                branches.Add(Branch(p.Branches[k], at, b, t, repo.TryGetProperty("p" + k, out var pr) ? pr : default));
                     }
                     else error ??= errorsByAlias.GetValueOrDefault("d" + i) ?? "GitHub did not return this repository's branches";
                 }
                 branches.Sort((a, b) => b.LastCommitAt.CompareTo(a.LastCommitAt));
                 states.Add(new(p.Repo.Repo, p.Repo.Main, p.Repo.PushedAt?.ToUnixTimeMilliseconds(), branches, p.Hidden, p.Repo.More, error));
             }
-            return (states, doc is null ? null : Rate(data));
+            return (states, doc is null ? null : Rate(data), prError);
         }
         finally { doc?.Dispose(); }
     }
 
-    private static WorkTrack Branch(string name, DateTimeOffset at, JsonElement node, JsonElement commit)
+    private static WorkTrack Branch(string name, DateTimeOffset at, JsonElement node, JsonElement commit, JsonElement prRef)
     {
         int? ahead = null, behind = null;
         if (node.TryGetProperty("compare", out var c) && c.ValueKind == JsonValueKind.Object)
@@ -229,34 +252,62 @@ public static class WorkTracksQuery
         var (status, head) = WorkTracks.ReadHandoff(handoff);
         // only the matched session address is kept: the rest of the message is never stored or sent
         return new(name, at.ToUnixTimeMilliseconds(), ahead, behind, WorkTracks.Cut(subject, WorkTracks.SubjectChars), tasks,
-            head, status, workAt, WorkTracks.SessionUrl(Str(commit, "message")));
+            head, status, workAt, WorkTracks.SessionUrl(Str(commit, "message")), PullRequest(prRef));
+    }
+
+    /// <summary>
+    /// The ref's pull request (pK): its latest open one, else its latest of any state, with the tip's CI state; null
+    /// without one or with a value outside GitHub's own set. An open one comes first, so a closed one touched later (a
+    /// comment, a bot) cannot hide it.
+    /// </summary>
+    private static TrackPr? PullRequest(JsonElement prRef)
+    {
+        if (prRef.ValueKind != JsonValueKind.Object) return null;
+        static JsonElement? First(JsonElement r, string alias) =>
+            r.TryGetProperty(alias, out var c) && c.ValueKind == JsonValueKind.Object && c.TryGetProperty("nodes", out var n)
+                && n.ValueKind == JsonValueKind.Array && n.GetArrayLength() > 0 ? n[0] : null;
+        if ((First(prRef, "prOpen") ?? First(prRef, "prLast")) is not { } pr) return null;
+        if (Int(pr, "number") is not { } number || number <= 0 || Str(pr, "state") is not { } state || !PrStates.Contains(state))
+            return null;
+        var repo = pr.TryGetProperty("repository", out var r) ? Str(r, "nameWithOwner") : null;
+        if (!WorkTracks.ValidRepo(repo)) return null; // the phone opens github.com/<repo>/pull/<number>: only a real owner/name
+        var review = Str(pr, "reviewDecision") is { } rv && Reviews.Contains(rv) ? rv : null;
+        var ci = prRef.TryGetProperty("target", out var tip) && tip.ValueKind == JsonValueKind.Object
+            && tip.TryGetProperty("statusCheckRollup", out var roll) && Str(roll, "state") is { } cs && CiStates.Contains(cs) ? cs : null;
+        return new(repo!, number, state, pr.TryGetProperty("isDraft", out var d) && d.ValueKind == JsonValueKind.True, review, ci);
     }
 
     // ---------------------------------------------------------------- shared
 
     /// <summary>
     /// The answer's data, and GitHub's errors by top-level alias. A missing HANDOFF.md comes back as an error at
-    /// "…target.handoff" with the field null: that only means "no file" and is skipped. An answer without data throws with
-    /// GitHub's first message.
+    /// "…target.handoff" with the field null: that only means "no file" and is skipped. An error inside a branch's pull
+    /// request alias ("dN", "pK", …) is returned apart, as PrError. An answer without data throws with GitHub's first message.
     /// </summary>
-    private static (JsonElement Data, Dictionary<string, string> ErrorsByAlias) Read(JsonElement root)
+    private static (JsonElement Data, Dictionary<string, string> ErrorsByAlias, string? PrError) Read(JsonElement root)
     {
         var errorsByAlias = new Dictionary<string, string>(StringComparer.Ordinal);
-        string? firstError = null;
+        string? firstError = null, prError = null;
         if (root.TryGetProperty("errors", out var errors) && errors.ValueKind == JsonValueKind.Array)
             foreach (var e in errors.EnumerateArray())
             {
                 var hasPath = e.TryGetProperty("path", out var p) && p.ValueKind == JsonValueKind.Array && p.GetArrayLength() > 0;
-                if (hasPath && p.GetArrayLength() > 1 && p[p.GetArrayLength() - 1] is { ValueKind: JsonValueKind.String } last
+                // "no such file" is an execution error, its path starting at an alias (dN); a validation error of the same
+                // field ("Field 'file' doesn't exist on type 'Commit'") has a path starting at "query" and must reach MissingField
+                var validation = hasPath && p[0] is { ValueKind: JsonValueKind.String } p0 && p0.GetString() == "query";
+                if (hasPath && !validation && p.GetArrayLength() > 1 && p[p.GetArrayLength() - 1] is { ValueKind: JsonValueKind.String } last
                     && last.GetString() == "handoff")
                     continue;
                 var msg = Str(e, "message") ?? "GitHub error";
                 firstError ??= msg;
+                if (hasPath && !validation && p.GetArrayLength() > 1 && p[1] is { ValueKind: JsonValueKind.String } second
+                    && second.GetString() is ['p', .. var k] && k.Length > 0 && k.All(char.IsAsciiDigit))
+                { prError ??= msg; continue; }
                 if (hasPath && p[0].ValueKind == JsonValueKind.String && p[0].GetString() is { } alias) errorsByAlias.TryAdd(alias, msg);
             }
         if (!root.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Object)
             throw new InvalidOperationException(firstError ?? "GitHub returned no data");
-        return (data, errorsByAlias);
+        return (data, errorsByAlias, prError);
     }
 
     private static WorkTracksRate? Rate(JsonElement data) =>
@@ -272,14 +323,20 @@ public static class WorkTracksQuery
     }
 
     /// <summary>
-    /// The field GitHub's schema lacks, from an error such as "Field 'file' doesn't exist on type 'Commit'", for the
-    /// fields the details request can do without; null otherwise.
+    /// The part GitHub's schema lacks, from an error such as "Field 'file' doesn't exist on type 'Commit'" (or an
+    /// argument it does not take or a value it does not know, which GitHub names by the field's alias: "Field 'prOpen'
+    /// doesn't accept argument 'states'"), for the parts the details request can do without: "file", "compare" or "pr";
+    /// null otherwise.
     /// </summary>
     internal static string? MissingField(string? message)
     {
-        if (message is null || !message.Contains("doesn't exist on type", StringComparison.Ordinal)) return null;
+        if (message is null || !(message.Contains("doesn't exist on type", StringComparison.Ordinal)
+            || message.Contains("doesn't accept argument", StringComparison.Ordinal)
+            || message.Contains("has an invalid value", StringComparison.Ordinal))) return null;
         if (message.Contains("'file'", StringComparison.Ordinal)) return "file";
         if (message.Contains("'compare'", StringComparison.Ordinal)) return "compare";
+        foreach (var f in (string[])["'associatedPullRequests'", "'prOpen'", "'prLast'", "'statusCheckRollup'", "'reviewDecision'", "'isDraft'"])
+            if (message.Contains(f, StringComparison.Ordinal)) return "pr";
         return null;
     }
 

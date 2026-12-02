@@ -15,6 +15,14 @@
   and a buzz; several at once come as one. Silent at start-up and for newly added repositories, no repeats, and no
   screen wake at night unless asked (**Alert on the phone when a track becomes blocked**, **Wake the screen for alerts
   at night too**).
+- Work tracks: a branch's pull request shows on its row as `#123 ✓` (CI of the latest commit, as in the GitHub widget,
+  and **approved** or **changes** when there is room); a tap opens it on the phone, and the track's details list it
+  with an **Open pull request** button. Merged and closed ones are hidden unless **Show merged and closed pull requests**
+  is on. Without these fields in GitHub's API, the agent asks again without them; a token that may not read pull
+  requests keeps the branches, without chips, and says so under **!**.
+- Work tracks: the agent hands the GitHub query to `gh` on standard input instead of its command line, so many branches
+  no longer pass Windows' command-line limit (every poll failed from about 80 branches in the window). A GitHub API
+  without HANDOFF.md support (`Commit.file`) now turns the HANDOFF lines off as intended instead of failing each poll.
 - Home Assistant dashboard: an open dashboard no longer loads again every few minutes, nor when the phone turns upright
   or back. With a `.local` address the agent asked Windows for any address of the name, which often answered with its
   IPv6 addresses alone; the IPv4 address to try then came and went, and each change built the panel's pages again. The
