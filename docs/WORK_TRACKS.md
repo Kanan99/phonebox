@@ -33,7 +33,8 @@ Options: **Days to show** (1–90, 30 by default), **Dim branches idle for (hour
 **Layout** (automatic: a board when the widget is wide and has at most 4 columns, otherwise a summary with one line per
 section, then the tracks that need you, then the newest), **Show only these sections** (for example `DFC` for a widget of its own, or
 `Other`), **Show active repositories in no section (Other)**, **Show the first lines of HANDOFF.md** (the status line is
-shown either way).
+shown either way), **Alert on the phone when a track becomes blocked** (on), **Wake the screen for alerts at night too
+(23:00 to 07:00)** (off).
 
 ## Status line
 
@@ -68,6 +69,27 @@ Use state=working while you work, review when it is ready for my review, done wh
 If the commit only changes HANDOFF.md, start its subject with "handoff:" and add [skip ci].
 Keep waiting= short and free of sensitive detail: it is shown on my desk phone.
 ```
+
+## Alerts
+
+When a track becomes blocked, the phone shows a banner and buzzes: "Work tracks: needs you" with
+`DFC · contract-ocr: Which OCR vendor?`. Several at once come as one ("3 work tracks need you"). You are alerted when a
+track's state turns to `blocked`, when a blocked track writes a new status line (another `at` or `waiting`: a new
+question), and when a branch the agent has not seen before is blocked with a status (or last commit) newer than its
+previous look at that repository. A track that stays blocked is not repeated, one that leaves the list and comes back
+unchanged stays silent, and a status GitHub fails to return once (with no new commit) changes nothing.
+
+Nothing is sent for what is already blocked when the agent starts, nor for a branch that comes into view long after it
+was blocked (the window grew, a cap moved, a repository was added to a section): that is not news. Between 23:00 and
+07:00 (the computer's clock) an alert does not take the phone out of the night screen unless **Wake the screen for
+alerts at night too** is on. The alert option covers every repository the agent reads as soon as one enabled widget
+has it on.
+
+Limits: the alert reaches the phone only while the PhoneBox app is in front (as for any PhoneBox notification; there
+is no Android system notification), and the phone drops one that is over a minute old when it reconnects. Alerts are
+worked out only while an enabled page has a Work tracks widget, every 3 minutes, so one can come up to about 3 minutes
+after the session pushed its status line. The same events can later drive PhoneBox rules (a `track-blocked` trigger is
+a possible follow-up).
 
 ## Session link
 

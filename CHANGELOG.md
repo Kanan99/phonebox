@@ -11,6 +11,10 @@
 - Work tracks: a track's details have an **Open session** button that opens the Claude Code cloud session behind its
   latest commit, from the commit's `Claude-Session:` trailer. The agent keeps only that link, never the rest of the
   message, and the phone app builds the claude.ai address itself (new app method `openClaudeSession`).
+- Work tracks: the phone alerts you when a track becomes blocked (or a blocked track asks something new), with a banner
+  and a buzz; several at once come as one. Silent at start-up and for newly added repositories, no repeats, and no
+  screen wake at night unless asked (**Alert on the phone when a track becomes blocked**, **Wake the screen for alerts
+  at night too**).
 - Home Assistant dashboard: an open dashboard no longer loads again every few minutes, nor when the phone turns upright
   or back. With a `.local` address the agent asked Windows for any address of the name, which often answered with its
   IPv6 addresses alone; the IPv4 address to try then came and went, and each change built the panel's pages again. The

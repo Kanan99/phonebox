@@ -390,6 +390,172 @@ public sealed class WorkTracksTests : IDisposable
     public void TheDetailsRequestAsksForTheMessage() =>
         Assert.Contains("messageHeadline message", WorkTracksQuery.BuildDetails(Picks(), new()).Query);
 
+    // ---------------------------------------------------------------- WT-3: alerts
+
+    /// <summary>A repository state for the alert tracker; a branch's last commit is its "at" (or 0).</summary>
+    private static WorkTracksRepoState RepoState(string repo, params (string Branch, string? State, long? At, string? Waiting)[] branches) =>
+        new(repo, "main", 0, branches.Select(b => new WorkTrack(b.Branch, b.At ?? 0, null, null, "s", [], null,
+            b.State is null ? null : new TrackStatus(b.State, b.Waiting, null, b.At))).ToList(), 0, false, null);
+
+    [Fact]
+    public void TheFirstLookIsSilent()
+    {
+        var alerts = new WorkTrackAlerts();
+        Assert.Empty(alerts.Observe([RepoState("o/a", ("x", "blocked", 1_000, "Proceed"))], 1_000));
+    }
+
+    [Fact]
+    public void BecomingBlockedAlertsOnceAndStayingBlockedIsSilent()
+    {
+        var alerts = new WorkTrackAlerts();
+        alerts.Observe([RepoState("o/a", ("x", "working", 1_000, null))], 1_000);
+        Assert.Equal(new TrackAlert("o/a", "x", "Proceed"), Assert.Single(alerts.Observe([RepoState("o/a", ("x", "blocked", 2_000, "Proceed"))], 200_000)));
+        Assert.Empty(alerts.Observe([RepoState("o/a", ("x", "blocked", 2_000, "Proceed"))], 400_000));
+    }
+
+    [Fact]
+    public void BlockedAgainAfterWorkingAlertsAgain()
+    {
+        var alerts = new WorkTrackAlerts();
+        alerts.Observe([RepoState("o/a", ("x", "blocked", 1, "A"))], 1_000);
+        Assert.Empty(alerts.Observe([RepoState("o/a", ("x", "working", 2, null))], 200_000));
+        Assert.Single(alerts.Observe([RepoState("o/a", ("x", "blocked", 3, "B"))], 400_000));
+    }
+
+    [Fact]
+    public void ANewQuestionFromABlockedTrackAlerts()
+    {
+        var alerts = new WorkTrackAlerts();
+        alerts.Observe([RepoState("o/a", ("x", "blocked", 1, "A"))], 1_000);
+        Assert.Single(alerts.Observe([RepoState("o/a", ("x", "blocked", 2, "A"))], 200_000));   // a new status time
+        Assert.Single(alerts.Observe([RepoState("o/a", ("x", "blocked", 2, "B"))], 400_000));   // other words
+    }
+
+    [Fact]
+    public void ANewBranchAlertsOnlyWhenItsBlockIsNews()
+    {
+        var alerts = new WorkTrackAlerts();
+        alerts.Observe([RepoState("o/a", ("x", "working", 1, null))], 1_000_000);
+        // a new session, blocked since the last look: news
+        Assert.Equal("y", Assert.Single(alerts.Observe([RepoState("o/a", ("x", "working", 1, null), ("y", "blocked", 1_100_000, "Q"))], 1_200_000)).Branch);
+        // an old branch coming into view (the window grew, a cap moved): blocked long before the last look, not news
+        Assert.Empty(alerts.Observe([RepoState("o/a", ("x", "working", 1, null), ("y", "blocked", 1_100_000, "Q"), ("z", "blocked", 5_000, "old"))], 1_400_000));
+    }
+
+    [Fact]
+    public void ABranchThatLeavesAndReturnsUnchangedIsSilent()
+    {
+        var alerts = new WorkTrackAlerts();
+        alerts.Observe([RepoState("o/a", ("x", "working", 1, null))], 1_000);
+        alerts.Observe([RepoState("o/a", ("x", "blocked", 2, "Q"))], 200_000);
+        Assert.Empty(alerts.Observe([RepoState("o/a")], 400_000));                                // dropped out (a cap, the window)
+        Assert.Empty(alerts.Observe([RepoState("o/a", ("x", "blocked", 2, "Q"))], 600_000));     // back, unchanged
+    }
+
+    [Fact]
+    public void AStatusMissingOnceWithoutANewCommitChangesNothing()
+    {
+        var alerts = new WorkTrackAlerts();
+        alerts.Observe([RepoState("o/a", ("x", "working", 1, null))], 1_000);
+        Assert.Single(alerts.Observe([RepoState("o/a", ("x", "blocked", 2, "Q"))], 200_000));
+        // GitHub did not answer the HANDOFF.md field this time: same last commit, no status
+        var noStatus = new WorkTracksRepoState("o/a", "main", 0, [new WorkTrack("x", 2, null, null, "s", [], null)], 0, false, null);
+        Assert.Empty(alerts.Observe([noStatus], 400_000));
+        Assert.Empty(alerts.Observe([RepoState("o/a", ("x", "blocked", 2, "Q"))], 600_000)); // not alerted twice
+    }
+
+    [Fact]
+    public void BranchNamesThatDifferOnlyInCaseAreTwoBranches()
+    {
+        var alerts = new WorkTrackAlerts();
+        alerts.Observe([RepoState("o/a", ("Fix", "blocked", 1, "A"), ("fix", "working", 1, null))], 1_000);
+        Assert.Empty(alerts.Observe([RepoState("O/A", ("Fix", "blocked", 1, "A"), ("fix", "working", 1, null))], 200_000));
+        Assert.Empty(alerts.Observe([RepoState("o/a", ("Fix", "blocked", 1, "A"), ("fix", "working", 1, null))], 400_000));
+    }
+
+    [Fact]
+    public void ARepositoryFirstSeenLaterAlertsOnlyForFreshBlocks()
+    {
+        var alerts = new WorkTrackAlerts();
+        alerts.Observe([RepoState("o/a")], 1_000_000);
+        // o/b failed until now, then is added: its long-blocked track is not news, a fresh one is
+        Assert.Empty(alerts.Observe([RepoState("o/a"), new("o/b", "main", 0, [], 0, false, "Could not resolve")], 1_200_000));
+        var found = alerts.Observe([RepoState("o/a"), RepoState("o/b", ("old", "blocked", 5_000, "Q"), ("new", "blocked", 1_150_000, "R"))], 1_400_000);
+        Assert.Equal("new", Assert.Single(found).Branch);
+        Assert.Single(alerts.Observe([RepoState("o/a"), RepoState("o/b", ("old", "blocked", 1_500_000, "S"), ("new", "blocked", 1_150_000, "R"))], 1_600_000));
+    }
+
+    [Fact]
+    public async Task APollAlertsThePhoneWhenATrackBecomesBlocked()
+    {
+        var push = new PushStore(NullLogger<PushStore>.Instance, Path.Combine(_dir, "events.json"));
+        var state = "working";
+        var (_, monitor) = Start(["BML: Kanan99/sim"], push: push, gh: GhWithState(() => state));
+        await monitor.PollAsync(CancellationToken.None);
+        Assert.Empty(push.Since(0)); // the start-up baseline
+        state = "blocked";
+        await monitor.PollAsync(CancellationToken.None);
+        var e = Assert.Single(push.Since(0));
+        Assert.Equal("notify", e.Kind);
+        var data = e.Data!.Value;
+        Assert.Equal("Work tracks: needs you", data.GetProperty("title").GetString());
+        Assert.Equal("BML · feat/RL-14: Proceed on plan step 3", data.GetProperty("text").GetString());
+        Assert.Equal("warn", data.GetProperty("level").GetString());
+        Assert.True(data.GetProperty("wake").GetBoolean()); // noon
+        await monitor.PollAsync(CancellationToken.None);
+        Assert.Single(push.Since(0)); // still blocked: no repeat
+    }
+
+    [Fact]
+    public async Task SeveralTracksBlockedAtOnceAreOneNotification()
+    {
+        var push = new PushStore(NullLogger<PushStore>.Instance, Path.Combine(_dir, "events.json"));
+        var state = "working";
+        var (_, monitor) = Start(["S: DevResearching/nav"], push: push, gh: GhWithState(() => state, both: true));
+        await monitor.PollAsync(CancellationToken.None);
+        state = "blocked";
+        await monitor.PollAsync(CancellationToken.None);
+        var data = Assert.Single(push.Since(0)).Data!.Value;
+        Assert.Equal("2 work tracks need you", data.GetProperty("title").GetString());
+        Assert.Contains("Other · feat/RL-14", data.GetProperty("text").GetString());
+        Assert.Contains("Other · fix/DEP-03", data.GetProperty("text").GetString());
+    }
+
+    [Fact]
+    public async Task WithAlertsOffNothingIsSent()
+    {
+        var push = new PushStore(NullLogger<PushStore>.Instance, Path.Combine(_dir, "events.json"));
+        var state = "working";
+        var (_, monitor) = Start(["S: Kanan99/sim"], alerts: false, push: push, gh: GhWithState(() => state));
+        await monitor.PollAsync(CancellationToken.None);
+        state = "blocked";
+        await monitor.PollAsync(CancellationToken.None);
+        Assert.Empty(push.Since(0));
+    }
+
+    [Theory]
+    [InlineData(2, false, false)]   // night: banner and buzz, the screen stays dark
+    [InlineData(2, true, true)]     // night, but the widget asks to be woken
+    [InlineData(23, false, false)]
+    [InlineData(7, false, true)]
+    public async Task AtNightTheScreenIsWokenOnlyWhenAsked(int hour, bool alertNight, bool wake)
+    {
+        _time.Now = new DateTimeOffset(2026, 12, 2, hour, 0, 0, TimeSpan.Zero);
+        var push = new PushStore(NullLogger<PushStore>.Instance, Path.Combine(_dir, "events.json"));
+        var state = "working";
+        var (_, monitor) = Start(["S: Kanan99/sim"], alertNight: alertNight, push: push, gh: GhWithState(() => state));
+        await monitor.PollAsync(CancellationToken.None);
+        state = "blocked";
+        _time.Now = _time.Now.AddMinutes(3);
+        await monitor.PollAsync(CancellationToken.None);
+        Assert.Equal(wake, Assert.Single(push.Since(0)).Data!.Value.GetProperty("wake").GetBoolean());
+    }
+
+    /// <summary>gh with sim's feat/RL-14 (and with both, fix/DEP-03 too) in the given state.</summary>
+    private Func<IReadOnlyList<string>, CancellationToken, Task<WorkTracksMonitor.GhAnswer>> GhWithState(Func<string> state, bool both = false) => (args, _) =>
+        Task.FromResult(new WorkTracksMonitor.GhAnswer(0, args[3].Contains("viewer") ? DiscoveryAnswer()
+            : DetailsAnswer(SimAlias(args[3]), state(), both ? state() : null), ""));
+
     [Fact]
     public async Task TheStatusReachesThePhoneWithTheHandoffLinesOnOrOff()
     {
@@ -656,9 +822,11 @@ public sealed class WorkTracksTests : IDisposable
 
     private (ConfigStore Store, WorkTracksMonitor Monitor) Start(string[] sections, bool widget = true, bool pageEnabled = true,
         bool handoff = true, bool other = true, int? days = null,
-        Func<IReadOnlyList<string>, CancellationToken, Task<WorkTracksMonitor.GhAnswer>>? gh = null)
+        Func<IReadOnlyList<string>, CancellationToken, Task<WorkTracksMonitor.GhAnswer>>? gh = null,
+        bool alerts = true, bool alertNight = false, PushStore? push = null)
     {
-        var options = new Dictionary<string, object> { ["sections"] = sections, ["handoff"] = handoff, ["other"] = other };
+        var options = new Dictionary<string, object> { ["sections"] = sections, ["handoff"] = handoff, ["other"] = other,
+            ["alerts"] = alerts, ["alertNight"] = alertNight };
         if (days is { } d) options["days"] = d;
         var json = JsonSerializer.Serialize(new
         {
@@ -674,7 +842,7 @@ public sealed class WorkTracksTests : IDisposable
         File.WriteAllText(path, json);
         var store = new ConfigStore(path);
         gh ??= (_, _) => throw new InvalidOperationException("no gh in this test");
-        return (store, new WorkTracksMonitor(store, NullLogger<WorkTracksMonitor>.Instance, gh, _time));
+        return (store, new WorkTracksMonitor(store, NullLogger<WorkTracksMonitor>.Instance, gh, _time, push));
     }
 
     /// <summary>gh answering the discovery request with <see cref="DiscoveryAnswer"/> and the details one with <see cref="DetailsAnswer"/>.</summary>
@@ -775,7 +943,7 @@ public sealed class WorkTracksTests : IDisposable
     private static int SimIndex(List<WorkTracksQuery.Pick> picks) => picks.FindIndex(p => p.Repo.Repo == "Kanan99/sim");
 
     /// <summary>The details of sim's picked branches: claude/new deleted meanwhile (null), feat/RL-14, fix/DEP-03 without HANDOFF.md.</summary>
-    private static string DetailsAnswer(string alias = "d0") => Data(new JsonObject
+    private static string DetailsAnswer(string alias = "d0", string b1State = "blocked", string? b2State = null) => Data(new JsonObject
     {
         ["rateLimit"] = new JsonObject { ["limit"] = 5000, ["cost"] = 3, ["remaining"] = 4987, ["resetAt"] = "2026-12-02T12:40:00Z" },
         [alias] = new JsonObject
@@ -784,8 +952,9 @@ public sealed class WorkTracksTests : IDisposable
             ["b1"] = Detail(Now.AddHours(-3), "RL-14: curriculum stages", aheadBy: 1, behindBy: 3,
                 message: "RL-14: curriculum stages\n\ninternal note: GPU box credentials rotated\n\nClaude-Session: https://claude.ai/code/session_017tjsPvg9zgpayqUjXXYrgc",
                 history: ["RL-14: curriculum stages", "X-02 bump obs schema", "wip", "D-9 on main"],
-                handoff: "<!-- track: state=blocked; waiting=Proceed on plan step 3; decisions=1 -->\n# HANDOFF\n\nNext: eval vs. SITL baseline\n"),
-            ["b2"] = Detail(Now.AddDays(-5), "DEP-03 retry param fetch", aheadBy: 6, behindBy: 2),
+                handoff: $"<!-- track: state={b1State}; waiting=Proceed on plan step 3; decisions=1 -->\n# HANDOFF\n\nNext: eval vs. SITL baseline\n"),
+            ["b2"] = Detail(Now.AddDays(-5), "DEP-03 retry param fetch", aheadBy: 6, behindBy: 2,
+                handoff: b2State is null ? null : $"<!-- track: state={b2State}; waiting=Which retry limit? -->\nretry"),
         },
     }, new JsonArray(new JsonObject
     {
@@ -798,5 +967,6 @@ public sealed class WorkTracksTests : IDisposable
     {
         public DateTimeOffset Now { get; set; } = now;
         public override DateTimeOffset GetUtcNow() => Now;
+        public override TimeZoneInfo LocalTimeZone => TimeZoneInfo.Utc; // the "computer's clock" of the night-time tests
     }
 }

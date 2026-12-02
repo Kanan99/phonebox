@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text.Json;
 
 namespace PhoneBox.Agent;
 
@@ -22,6 +23,8 @@ public sealed class WorkTracksMonitor : BackgroundService
     private readonly ILogger<WorkTracksMonitor> _log;
     private readonly Func<IReadOnlyList<string>, CancellationToken, Task<GhAnswer>> _gh;
     private readonly TimeProvider _time;
+    private readonly PushStore? _push;
+    private readonly WorkTrackAlerts _alerts = new();
 
     private volatile WorkTracksSnapshot? _snap;
     private WorkTracksQuery.Features _features = new();
@@ -31,15 +34,16 @@ public sealed class WorkTracksMonitor : BackgroundService
     private string _polledKey = "";
     private int _failures;
 
-    public WorkTracksMonitor(ConfigStore config, ILogger<WorkTracksMonitor> log) : this(config, log, RunGh, TimeProvider.System) { }
+    public WorkTracksMonitor(ConfigStore config, PushStore push, ILogger<WorkTracksMonitor> log) : this(config, log, RunGh, TimeProvider.System, push) { }
 
     internal WorkTracksMonitor(ConfigStore config, ILogger<WorkTracksMonitor> log,
-        Func<IReadOnlyList<string>, CancellationToken, Task<GhAnswer>> gh, TimeProvider time)
+        Func<IReadOnlyList<string>, CancellationToken, Task<GhAnswer>> gh, TimeProvider time, PushStore? push = null)
     {
         _config = config;
         _log = log;
         _gh = gh;
         _time = time;
+        _push = push;
     }
 
     internal DateTimeOffset NextPoll => _nextPoll;
@@ -146,6 +150,27 @@ public sealed class WorkTracksMonitor : BackgroundService
         _failures = 0;
         _snap = new(states, configErrors, [.. _featureNotes], now.ToUnixTimeMilliseconds(), null, rate, found.Viewer, days);
         _nextPoll = NextAfterSuccess(now, rate);
+        Alert(cfg, _alerts.Observe(states, now.ToUnixTimeMilliseconds()));
+    }
+
+    /// <summary>
+    /// The tracks that have just become blocked, as one notification on the phone (several at once are grouped). The
+    /// tracker runs whatever the option says, so turning alerts on does not set off everything already blocked. The
+    /// phone shows it like a webhook notify (a banner, and a buzz); the screen is woken except at night (23:00 to 07:00
+    /// on this computer's clock) unless a widget asks for that too.
+    /// </summary>
+    private void Alert(AgentConfig cfg, List<TrackAlert> alerts)
+    {
+        if (alerts.Count == 0 || _push is null || !WorkTracks.AlertsWanted(cfg)) return;
+        var sectionOf = WorkTracks.SectionOf(cfg);
+        string Line(TrackAlert a) => (sectionOf.TryGetValue(a.Repo, out var s) ? s : "Other") + " · " + a.Branch
+            + (a.Waiting is { Length: > 0 } w ? ": " + w : "");
+        var title = alerts.Count == 1 ? "Work tracks: needs you" : $"{alerts.Count} work tracks need you";
+        var text = string.Join("; ", alerts.Take(5).Select(Line)) + (alerts.Count > 5 ? $"; +{alerts.Count - 5} more" : "");
+        var hour = _time.GetLocalNow().Hour;
+        var wake = hour is >= 7 and < 23 || WorkTracks.AlertNightWanted(cfg);
+        _push.Emit("notify", JsonSerializer.SerializeToElement(new { title, text, level = "warn", wake, seconds = 12 }));
+        _log.LogInformation("work tracks: {Count} track(s) need you", alerts.Count);
     }
 
     private void Fail(DateTimeOffset now, List<string> configErrors, string? failure, bool rateLimited)

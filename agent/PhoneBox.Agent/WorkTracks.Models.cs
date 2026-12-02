@@ -156,6 +156,21 @@ public static partial class WorkTracks
     /// <summary>An enabled widget shows the HANDOFF.md lines (on by default).</summary>
     internal static bool HandoffWanted(AgentConfig cfg) => Widgets(cfg).Any(w => w.Bool("handoff") != false);
 
+    /// <summary>An enabled widget alerts the phone when a track becomes blocked (on by default).</summary>
+    internal static bool AlertsWanted(AgentConfig cfg) => Widgets(cfg).Any(w => w.Bool("alerts") != false);
+
+    /// <summary>An enabled widget with alerts on also wakes the screen for them at night, 23:00 to 07:00 (off by default).</summary>
+    internal static bool AlertNightWanted(AgentConfig cfg) => Widgets(cfg).Any(w => w.Bool("alerts") != false && w.Bool("alertNight") == true);
+
+    /// <summary>The section a repository is listed in (the first one), for alert texts; null when it is in none.</summary>
+    internal static Dictionary<string, string> SectionOf(AgentConfig cfg)
+    {
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var s in Sections(cfg).Sections)
+            foreach (var r in s.Repos) map.TryAdd(r, s.Name);
+        return map;
+    }
+
     /// <summary>An enabled widget shows the active repositories that are in none of its sections (on by default).</summary>
     internal static bool OtherWanted(AgentConfig cfg) => Widgets(cfg).Any(w => w.Bool("other") != false);
 
