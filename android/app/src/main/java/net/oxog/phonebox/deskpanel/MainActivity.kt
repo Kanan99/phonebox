@@ -69,6 +69,7 @@ class MainActivity : Activity(), SensorEventListener {
     private val panelLanguageTag = Regex("auto|[a-z]{2}(-[A-Za-z]{2,4})?")
     // owner (GitHub's user and organization names) / repository
     private val gitHubRepo = Regex("[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}")
+    private val claudeSessionId = Regex("[A-Za-z0-9]{1,64}")
     private val panelPreferences by lazy { getSharedPreferences("panel-ui", MODE_PRIVATE) }
 
     private fun pairingContext(): Context {
@@ -1096,6 +1097,23 @@ class MainActivity : Activity(), SensorEventListener {
         fun openGitHubPullRequest(key: String, repo: String, number: Int): Boolean {
             if (!ok(key) || number <= 0 || !gitHubRepo.matches(repo) || repo.endsWith("/.") || repo.endsWith("/..")) return false
             val intent = Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://github.com/$repo/pull/$number"))
+                .addCategory(Intent.CATEGORY_BROWSABLE)
+            runOnUiThread {
+                // with screen pinning on, Android itself refuses to leave the panel; nothing to open is no error either
+                try { startActivity(intent) } catch (_: android.content.ActivityNotFoundException) { }
+            }
+            return true
+        }
+
+        /**
+         * A track of the Work tracks widget: opens the Claude Code cloud session that made its last commit, in the Claude
+         * app or the browser. The panel passes only the session id the agent reported, and the address is built here, so
+         * the page can open nothing but a claude.ai session.
+         */
+        @JavascriptInterface
+        fun openClaudeSession(key: String, id: String): Boolean {
+            if (!ok(key) || !claudeSessionId.matches(id)) return false
+            val intent = Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://claude.ai/code/session_$id"))
                 .addCategory(Intent.CATEGORY_BROWSABLE)
             runOnUiThread {
                 // with screen pinning on, Android itself refuses to leave the panel; nothing to open is no error either

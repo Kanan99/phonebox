@@ -151,7 +151,7 @@ public static class WorkTracksQuery
                 decl.Add($"$r{i}_{k}:String!");
                 body.Append($"    b{k}: ref(qualifiedName:$r{i}_{k}) {{ name\n");
                 if (compare) body.Append($"      compare(headRef:$m{i}) {{ aheadBy behindBy }}\n");
-                body.Append("      target { ... on Commit { committedDate messageHeadline\n");
+                body.Append("      target { ... on Commit { committedDate messageHeadline message\n");
                 body.Append($"        history(first:{HistoryDepth}) {{ nodes {{ messageHeadline committedDate }} }}\n");
                 if (f.Handoff) body.Append("        handoff: file(path:\"HANDOFF.md\") { object { ... on Blob { text isBinary } } }\n");
                 body.Append("      } } }\n");
@@ -227,8 +227,9 @@ public static class WorkTracksQuery
             && !(blob.TryGetProperty("isBinary", out var bin) && bin.ValueKind == JsonValueKind.True))
             handoff = Str(blob, "text");
         var (status, head) = WorkTracks.ReadHandoff(handoff);
+        // only the matched session address is kept: the rest of the message is never stored or sent
         return new(name, at.ToUnixTimeMilliseconds(), ahead, behind, WorkTracks.Cut(subject, WorkTracks.SubjectChars), tasks,
-            head, status, workAt);
+            head, status, workAt, WorkTracks.SessionUrl(Str(commit, "message")));
     }
 
     // ---------------------------------------------------------------- shared

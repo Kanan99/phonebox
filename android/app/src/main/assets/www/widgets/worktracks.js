@@ -1,4 +1,4 @@
-import { h, haptic, icon, lastUserTouch, api, tp, tpv, WIDGET_ICONS } from '../main.js';
+import { api, bridge, h, haptic, icon, lastUserTouch, PREVIEW, tp, tpv, WIDGET_ICONS } from '../main.js';
 import { W } from '../registry.js';
 import { every } from './helpers.js';
 
@@ -18,6 +18,8 @@ const ORDER = { blocked: 0, review: 1, working: 2, done: 4 };
 // a state is shown as written, but only these become a class name (data never goes into className)
 const rank = (state) => (Object.prototype.hasOwnProperty.call(ORDER, state) ? ORDER[state] : 3);
 const stateClass = (state) => (Object.prototype.hasOwnProperty.call(ORDER, state) ? state : 'other');
+// the id of a session address the agent sent; checked again here, and the app builds the address itself from it
+const SESSION = /^https:\/\/claude\.ai\/code\/session_([A-Za-z0-9]{1,64})$/;
 let styled = false;
 
 function addStyle() {
@@ -63,6 +65,9 @@ function addStyle() {
 .wt-panel .wt-subject { margin: 12px 0 0; font-size: 13px; overflow-wrap: anywhere; }
 .wt-panel .wt-handoff { margin: 12px 0 0; padding: 8px 10px; border-left: 2px solid rgba(148,163,184,.4); color: var(--muted); font-size: 12px;
   line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
+.wt-panel .wt-open { display: inline-flex; align-items: center; gap: 8px; min-height: 44px; margin: 12px 0 0; padding: 0 16px;
+  border: 1px solid var(--accent, #2dd4bf); border-radius: 10px; background: rgba(148,163,184,.14); color: var(--text); font: inherit;
+  font-size: 14px; font-weight: 700; cursor: pointer; }
 .wt-panel .wt-errors div { padding: 6px 0; border-top: 1px solid var(--line); color: #fcd34d; font-size: 12px; overflow-wrap: anywhere; }`;
   document.head.append(css);
 }
@@ -212,6 +217,15 @@ W.worktracks = {
       dialog = { backdrop, dismiss, refresh: fill };
       fill();
     };
+    // the cloud session behind the track's last commit: only in the phone app (not the settings preview), and only
+    // through the app's own method, which opens nothing but a claude.ai session
+    const openSession = (b) => {
+      const id = b.sessionUrl && SESSION.exec(b.sessionUrl);
+      if (!id || PREVIEW || !bridge || !bridge.openClaudeSession) return null;
+      const button = h('button', 'wt-open', icon('external-link'), tp('Open session'));
+      button.addEventListener('click', () => { haptic(); bridge.openClaudeSession(id[1]); });
+      return button;
+    };
     const cell = (label, value) => (value == null || value === '' ? null : h('div', 'session-cell', h('span', null, tp(label)), h('strong', null, String(value))));
     const navButton = (text, label, fn) => { const x = h('button', null, text); x.setAttribute('aria-label', tp(label)); x.addEventListener('click', fn); return x; };
 
@@ -238,6 +252,7 @@ W.worktracks = {
           cell('Tasks', b.tasks.join(' ') || null),
           cell('Last commit', b.lastCommitAt !== t.workAt ? ago(b.lastCommitAt) : null)),
         st && st.waiting ? h('p', 'wt-wait', tp('Needs from you') + ': ' + st.waiting) : null,
+        openSession(b),
         h('p', 'wt-subject', b.subject),
         h('div', 'wt-handoff', b.handoff == null ? tp('No HANDOFF.md on this branch (or its lines are turned off)')
           : b.handoff.length ? b.handoff.join('\n') : st ? tp('HANDOFF.md has only its status line') : tp('HANDOFF.md is empty')),

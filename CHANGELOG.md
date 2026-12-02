@@ -8,6 +8,9 @@
   narrow, **Layout** option), a tap opens a track's details, and **Show only these sections** gives a section a widget of
   its own. Status-only commits (subject `handoff: …`) no longer make a branch look freshly worked on. See
   docs/WORK_TRACKS.md.
+- Work tracks: a track's details have an **Open session** button that opens the Claude Code cloud session behind its
+  latest commit, from the commit's `Claude-Session:` trailer. The agent keeps only that link, never the rest of the
+  message, and the phone app builds the claude.ai address itself (new app method `openClaudeSession`).
 - Home Assistant dashboard: an open dashboard no longer loads again every few minutes, nor when the phone turns upright
   or back. With a `.local` address the agent asked Windows for any address of the name, which often answered with its
   IPv6 addresses alone; the IPv4 address to try then came and went, and each change built the panel's pages again. The

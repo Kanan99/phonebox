@@ -69,6 +69,16 @@ If the commit only changes HANDOFF.md, start its subject with "handoff:" and add
 Keep waiting= short and free of sensitive detail: it is shown on my desk phone.
 ```
 
+## Session link
+
+Commits made by a Claude Code cloud session carry a trailer line such as
+`Claude-Session: https://claude.ai/code/session_0113Qdsq422uJFkeWLKh4rGQ`. When a branch's latest commit has one, its
+details show **Open session**, which opens that session on the phone (in the Claude app if it handles claude.ai links,
+otherwise the browser). The agent keeps only an address of exactly that form (the last such line of the message) and
+never sends the rest of the commit message to the phone. The phone app builds the address itself from the session id,
+so the button can open nothing but a claude.ai session. It needs a PhoneBox app with the `openClaudeSession` method
+(this branch's build); with an older app, or in the settings page's live preview, the button is not shown.
+
 ## How it asks GitHub
 
 Every 3 minutes, only while an enabled page has the widget, two GraphQL requests through `gh api graphql`:
@@ -77,7 +87,8 @@ Every 3 minutes, only while an enabled page has the widget, two GraphQL requests
    plus every repository a section lists (also other owners'); for each its default branch, last push, and the name and
    commit date of up to 100 branches. This finds every recent branch whatever order GitHub lists them in.
 2. **Details**, only for the branches with commits in the window (other than the default branch): ahead / behind,
-   recent commit subjects and dates, `HANDOFF.md` with its status line. The newest 50 branches per repository and 150 in
+   recent commit subjects and dates, the latest commit's message (for the session link), `HANDOFF.md` with its status
+   line. The newest 50 branches per repository and 150 in
    all are read; the repositories your sections list are read first, and the others only while a widget shows Other.
 
 - Owner, repository and branch names are sent as GraphQL variables, never pasted into the query.
@@ -106,4 +117,8 @@ HANDOFF.md lines only while a widget shows them. Everything is drawn as plain te
 - A column shows what fits; the rest is behind "+N more" (with how many of them need you). Tap it for the full list.
 - A repository with more than 50 branches in the window, or past the 150 in all, has its oldest ones counted as "not
   read": a blocked branch among them is not seen. A session that pushes its status line keeps its branch among the newest.
+- The session link is whatever `Claude-Session:` line the latest commit's author wrote (any line of the message, so a
+  squash merge's body counts too); it is checked to be a claude.ai session address, not that it is your session.
+- The session link comes from the branch's latest commit only. A commit made by hand (or a merge commit) on top hides
+  it until the session commits again. Sessions told not to add attribution trailers leave no link.
 - If the last 10 commits of a branch are all status commits, its "last work" is the oldest of them (the real work is older).

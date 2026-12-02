@@ -350,6 +350,46 @@ public sealed class WorkTracksTests : IDisposable
         Assert.Equal(Now.AddDays(-2).ToUnixTimeMilliseconds(), b.WorkAt);
     }
 
+    // ---------------------------------------------------------------- WT-2: the session link
+
+    [Theory]
+    [InlineData("Fix it\n\nClaude-Session: https://claude.ai/code/session_0113Qdsq422uJFkeWLKh4rGQ", "https://claude.ai/code/session_0113Qdsq422uJFkeWLKh4rGQ")]
+    [InlineData("Fix it\r\n\r\nClaude-Session: https://claude.ai/code/session_abc\r\n", "https://claude.ai/code/session_abc")]        // CRLF
+    [InlineData("A\n\nClaude-Session: https://claude.ai/code/session_old\nClaude-Session: https://claude.ai/code/session_new", "https://claude.ai/code/session_new")] // last wins
+    [InlineData("Squash (#12)\n\n* part one\nClaude-Session: https://claude.ai/code/session_mid\n\n---------\nCo-authored-by: x", "https://claude.ai/code/session_mid")] // mid-body
+    [InlineData("No trailer here", null)]
+    [InlineData("", null)]
+    [InlineData("Claude-Session: http://claude.ai/code/session_abc", null)]                      // not https
+    [InlineData("Claude-Session: https://claude.ai.evil.com/code/session_abc", null)]            // look-alike host
+    [InlineData("Claude-Session: https://evil.com/?https://claude.ai/code/session_abc", null)]   // address inside another
+    [InlineData("Claude-Session: https://claudexai/code/session_abc", null)]                     // the dot is a dot
+    [InlineData("Claude-Session: https://claude.ai/code/session_abc/../../settings", null)]      // extra path
+    [InlineData("Claude-Session: https://claude.ai/code/session_abc?next=https://evil.com", null)]
+    [InlineData("Claude-Session: https://claude.ai/code/session_abc\" onclick=\"x", null)]
+    [InlineData("Claude-Session: https://claude.ai/code/session_", null)]                        // no id
+    [InlineData("see Claude-Session: https://claude.ai/code/session_abc", null)]                 // not a trailer line
+    [InlineData("claude-session: https://claude.ai/code/session_abc", null)]                     // the trailer's own spelling
+    public void TheSessionLinkIsTakenOnlyFromAStrictTrailer(string message, string? url) => Assert.Equal(url, WorkTracks.SessionUrl(message));
+
+    [Fact]
+    public void AnOverlongSessionIdIsRejected() =>
+        Assert.Null(WorkTracks.SessionUrl("Claude-Session: https://claude.ai/code/session_" + new string('a', 65)));
+
+    [Fact]
+    public async Task OnlyTheSessionLinkReachesThePhoneNeverTheMessage()
+    {
+        var (store, monitor) = Start(["S: DevResearching/nav"], gh: Gh([]));
+        await monitor.PollAsync(CancellationToken.None);
+        var text = JsonSerializer.Serialize(monitor.ForPhone(store.Get()), Web);
+        Assert.Contains("\"sessionUrl\":\"https://claude.ai/code/session_017tjsPvg9zgpayqUjXXYrgc\"", text);
+        Assert.DoesNotContain("internal note", text); // the body of the commit message stays on the computer
+        Assert.Contains("\"sessionUrl\":null", text);  // a commit without the trailer: no link, so no button
+    }
+
+    [Fact]
+    public void TheDetailsRequestAsksForTheMessage() =>
+        Assert.Contains("messageHeadline message", WorkTracksQuery.BuildDetails(Picks(), new()).Query);
+
     [Fact]
     public async Task TheStatusReachesThePhoneWithTheHandoffLinesOnOrOff()
     {
@@ -716,13 +756,14 @@ public sealed class WorkTracksTests : IDisposable
     }
 
     private static JsonObject Detail(DateTimeOffset at, string subject, int? aheadBy = null, int? behindBy = null, string[]? history = null,
-        string? handoff = null) => new()
+        string? handoff = null, string? message = null) => new()
         {
             ["compare"] = aheadBy is null ? null : new JsonObject { ["aheadBy"] = aheadBy, ["behindBy"] = behindBy },
             ["target"] = new JsonObject
             {
                 ["committedDate"] = Iso(at),
                 ["messageHeadline"] = subject,
+                ["message"] = message ?? subject,
                 ["history"] = new JsonObject { ["nodes"] = new JsonArray((history ?? [subject]).Select(s => (JsonNode)new JsonObject { ["messageHeadline"] = s }).ToArray()) },
                 ["handoff"] = handoff is null ? null : new JsonObject { ["object"] = new JsonObject { ["text"] = handoff, ["isBinary"] = false } },
             },
@@ -741,6 +782,7 @@ public sealed class WorkTracksTests : IDisposable
         {
             ["b0"] = null,
             ["b1"] = Detail(Now.AddHours(-3), "RL-14: curriculum stages", aheadBy: 1, behindBy: 3,
+                message: "RL-14: curriculum stages\n\ninternal note: GPU box credentials rotated\n\nClaude-Session: https://claude.ai/code/session_017tjsPvg9zgpayqUjXXYrgc",
                 history: ["RL-14: curriculum stages", "X-02 bump obs schema", "wip", "D-9 on main"],
                 handoff: "<!-- track: state=blocked; waiting=Proceed on plan step 3; decisions=1 -->\n# HANDOFF\n\nNext: eval vs. SITL baseline\n"),
             ["b2"] = Detail(Now.AddDays(-5), "DEP-03 retry param fetch", aheadBy: 6, behindBy: 2),

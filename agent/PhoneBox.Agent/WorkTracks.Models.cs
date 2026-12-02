@@ -20,10 +20,13 @@ public sealed record TrackStatus(string State, string? Waiting, int? Decisions, 
 /// push time on a branch). Subject / WorkAt: the newest commit that is not a status-only commit (subject starting with
 /// "handoff:"), so a status update does not make the branch look freshly worked on; WorkAt is null when the last commits
 /// are all status commits. Handoff: the first lines of HANDOFF.md without its status line, null when the branch has none
-/// (or no widget shows them). Status: that status line, sent whatever the HANDOFF option says.
+/// (or no widget shows them). Status: that status line, sent whatever the HANDOFF option says. SessionUrl: the cloud
+/// session that made the tip commit, from its last "Claude-Session:" trailer (only a strictly matching
+/// https://claude.ai/code/session_… address; the message itself never leaves the agent).
 /// </summary>
 public sealed record WorkTrack(string Name, long LastCommitAt, int? Ahead, int? Behind, string Subject,
-    IReadOnlyList<string> Tasks, IReadOnlyList<string>? Handoff, TrackStatus? Status = null, long? WorkAt = null);
+    IReadOnlyList<string> Tasks, IReadOnlyList<string>? Handoff, TrackStatus? Status = null, long? WorkAt = null,
+    string? SessionUrl = null);
 
 /// <summary>
 /// One repository: its default branch, last push, and its branches in the window (newest first). Hidden: branches in the
@@ -67,6 +70,10 @@ public static partial class WorkTracks
     // line 1 of HANDOFF.md: "<!-- track: key=value; key=value -->", the comment alone on the line (the body stops at the first "-->")
     [GeneratedRegex(@"^\s*<!--\s*track:(?<body>(?:(?!-->).)*)-->\s*$", RegexOptions.IgnoreCase)]
     private static partial Regex TrackLineRegex();
+
+    // a whole line "Claude-Session: https://claude.ai/code/session_<letters and digits>", nothing before or after the address
+    [GeneratedRegex(@"^[ \t]*Claude-Session:[ \t]*(?<url>https://claude\.ai/code/session_[A-Za-z0-9]{1,64})[ \t]*\r?$", RegexOptions.Multiline | RegexOptions.CultureInvariant)]
+    private static partial Regex SessionTrailerRegex();
 
     // RL-nn, DEP-nn, D-nn, X-nn: not inside a longer word ("XD-1", "MD-5") and not followed by more digits
     [GeneratedRegex(@"(?<![A-Za-z0-9])(?:RL|DEP|D|X)-[0-9]{1,4}(?![0-9])")]
@@ -206,6 +213,13 @@ public static partial class WorkTracks
         if (!TrackLineRegex().IsMatch(first)) return (null, HandoffHead(t));
         return (ParseTrackLine(first), HandoffHead(nl < 0 ? "" : t[(nl + 1)..]));
     }
+
+    /// <summary>
+    /// The session address of a commit message's last "Claude-Session:" line, or null. Strict: https, the claude.ai host,
+    /// the /code/session_ path and an id of letters and digits, alone on its line (a squash merge may carry it mid-body).
+    /// </summary>
+    public static string? SessionUrl(string? message) =>
+        string.IsNullOrEmpty(message) ? null : SessionTrailerRegex().Matches(message).LastOrDefault()?.Groups["url"].Value;
 
     /// <summary>A status-only commit (the convention in docs/WORK_TRACKS.md): its subject starts with "handoff:".</summary>
     public static bool IsStatusCommit(string? subject) =>
