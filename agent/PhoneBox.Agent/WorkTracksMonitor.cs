@@ -3,10 +3,10 @@ using System.Diagnostics;
 namespace PhoneBox.Agent;
 
 /// <summary>
-/// Branches pushed in the last 7 days in the repositories the Work tracks widgets list, through the GitHub CLI (gh) the
-/// way <see cref="GitHubMonitor"/> reads pull requests: one GraphQL request every 3 minutes, only while an enabled page
-/// has such a widget. GitHub's rate limit is read from each answer: below a tenth of it the next poll waits for the reset;
-/// failures back off from 3 minutes to an hour. The phone reads the last snapshot through /api/work/tracks.
+/// Recent work across the user's GitHub repositories, through the GitHub CLI (gh) the way <see cref="GitHubMonitor"/>
+/// reads pull requests: every 3 minutes, only while an enabled page has a Work tracks widget, two GraphQL requests (see
+/// <see cref="WorkTracksQuery"/>). GitHub's rate limit is read from each answer: below a tenth of it the next poll waits
+/// for the reset; failures back off from 3 minutes to an hour. The phone reads the last snapshot through /api/work/tracks.
 /// </summary>
 public sealed class WorkTracksMonitor : BackgroundService
 {
@@ -61,7 +61,7 @@ public sealed class WorkTracksMonitor : BackgroundService
         }
     }
 
-    /// <summary>A poll is due on its schedule, after a refresh, or when the widgets' repository list changed.</summary>
+    /// <summary>A poll is due on its schedule, after a refresh, or when the listed repositories or the window changed.</summary>
     internal bool Due(bool woke)
     {
         var cfg = _config.Get();
@@ -69,50 +69,61 @@ public sealed class WorkTracksMonitor : BackgroundService
         var now = _time.GetUtcNow();
         if (now >= _nextPoll) return true;
         if (now - _lastPoll < MinGap) return false;
-        return woke || Key(WorkTracks.Repos(cfg).Repos) != _polledKey;
+        return woke || Key(cfg) != _polledKey;
     }
 
-    private static string Key(IEnumerable<WorkTracksRepo> repos) => string.Join("\n", repos.Select(r => r.FullName + "|" + r.Main));
+    private static string Key(AgentConfig cfg) =>
+        WorkTracks.Days(cfg) + "|" + string.Join(",", WorkTracks.Sections(cfg).Listed.Select(r => r.ToLowerInvariant()));
 
-    /// <summary>One poll: GitHub is asked once (again without a field GitHub's schema turns out not to have).</summary>
+    private sealed record Asked(string? Body, string? Failure, bool RateLimited);
+
+    private async Task<Asked> Ask(string query, List<KeyValuePair<string, string>> vars, CancellationToken ct)
+    {
+        var args = new List<string> { "api", "graphql", "-f", "query=" + query };
+        foreach (var v in vars) { args.Add("-f"); args.Add(v.Key + "=" + v.Value); } // -f: always a string, never @file
+        GhAnswer answer;
+        try { answer = await _gh(args, ct); }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex) { return new(null, ex.Message, false); }
+        // gh exits 1 when the answer has "errors", but the body still has the data of the parts that worked
+        var body = answer.Output.TrimStart();
+        if (body.StartsWith('{')) return new(body, null, false);
+        return new(null, "gh: " + (answer.Error.Trim().Split('\n')[0] is { Length: > 0 } e ? e : "exit code " + answer.ExitCode),
+            IsRateLimit(answer.Error));
+    }
+
+    /// <summary>One poll: discovery, then the details of the branches in the window (again without a field GitHub lacks).</summary>
     internal async Task PollAsync(CancellationToken ct)
     {
-        var (repos, configErrors) = WorkTracks.Repos(_config.Get());
+        var cfg = _config.Get();
+        var (_, listed, configErrors) = WorkTracks.Sections(cfg);
+        var days = WorkTracks.Days(cfg);
         var now = _time.GetUtcNow();
         _lastPoll = now;
-        _polledKey = Key(repos);
-        if (repos.Count == 0)
+        _polledKey = Key(cfg);
+
+        var (q1, v1) = WorkTracksQuery.BuildDiscovery(listed);
+        var a1 = await Ask(q1, v1, ct);
+        if (a1.Body is null) { Fail(now, configErrors, a1.Failure, a1.RateLimited); return; }
+        WorkTracksQuery.Discovery found;
+        try { found = WorkTracksQuery.ParseDiscovery(a1.Body, listed); }
+        catch (Exception ex) when (ex is InvalidOperationException or System.Text.Json.JsonException)
+        { Fail(now, configErrors, ex.Message, IsRateLimit(ex.Message)); return; }
+
+        var picks = WorkTracksQuery.Choose(found.Repos, listed, now, days);
+        var rate = found.Rate;
+        List<WorkTracksRepoState>? states = null;
+        if (!picks.Any(p => p.Branches.Count > 0)) states = WorkTracksQuery.ParseDetails(null, picks).Repos;
+        for (var attempt = 0; states is null && attempt < 3; attempt++)
         {
-            _snap = new([], configErrors, [], now.ToUnixTimeMilliseconds(), null, null);
-            _nextPoll = now + PollEvery;
-            return;
-        }
-        string? failure = null;
-        var rateLimited = false;
-        for (var attempt = 0; attempt < 3; attempt++)
-        {
-            var (query, vars) = WorkTracksQuery.Build(repos, _features);
-            var args = new List<string> { "api", "graphql", "-f", "query=" + query };
-            foreach (var v in vars) { args.Add("-f"); args.Add(v.Key + "=" + v.Value); } // -f: always a string, never @file
-            GhAnswer answer;
-            try { answer = await _gh(args, ct); }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-            catch (Exception ex) { failure = ex.Message; break; }
-            // gh exits 1 when the answer has "errors", but the body still has the data of the repositories that worked
-            var body = answer.Output.TrimStart();
-            if (!body.StartsWith('{'))
-            {
-                failure = "gh: " + (answer.Error.Trim().Split('\n')[0] is { Length: > 0 } e ? e : "exit code " + answer.ExitCode);
-                rateLimited = IsRateLimit(answer.Error);
-                break;
-            }
+            var (q2, v2) = WorkTracksQuery.BuildDetails(picks, _features);
+            var a2 = await Ask(q2, v2, ct);
+            if (a2.Body is null) { Fail(now, configErrors, a2.Failure, a2.RateLimited); return; }
             try
             {
-                var result = WorkTracksQuery.Parse(body, repos, now);
-                _failures = 0;
-                _snap = new(result.Repos, configErrors, [.. _featureNotes], now.ToUnixTimeMilliseconds(), null, result.Rate);
-                _nextPoll = NextAfterSuccess(now, result.Rate);
-                return;
+                var (parsed, r2) = WorkTracksQuery.ParseDetails(a2.Body, picks);
+                states = parsed;
+                rate = r2 ?? rate;
             }
             catch (Exception ex) when (ex is InvalidOperationException or System.Text.Json.JsonException)
             {
@@ -127,11 +138,18 @@ public sealed class WorkTracksMonitor : BackgroundService
                         _featureNotes.Add("Ahead / behind is off: GitHub's API has no Ref.compare here");
                         continue;
                 }
-                failure = ex.Message;
-                rateLimited = IsRateLimit(ex.Message);
-                break;
+                Fail(now, configErrors, ex.Message, IsRateLimit(ex.Message));
+                return;
             }
         }
+        if (states is null) { Fail(now, configErrors, "GitHub request failed", false); return; }
+        _failures = 0;
+        _snap = new(states, configErrors, [.. _featureNotes], now.ToUnixTimeMilliseconds(), null, rate, found.Viewer, days);
+        _nextPoll = NextAfterSuccess(now, rate);
+    }
+
+    private void Fail(DateTimeOffset now, List<string> configErrors, string? failure, bool rateLimited)
+    {
         _failures++;
         var wait = TimeSpan.FromMinutes(Math.Min(MaxBackoff.TotalMinutes, PollEvery.TotalMinutes * Math.Pow(2, _failures - 1)));
         if (rateLimited && _snap?.Rate is { ResetAt: > 0 } r)
@@ -141,7 +159,7 @@ public sealed class WorkTracksMonitor : BackgroundService
         }
         _nextPoll = now + wait;
         _log.LogDebug("work tracks: {Msg}; next poll in {Wait}", failure, wait);
-        var kept = _snap ?? new([], [], [], null, null, null);
+        var kept = _snap ?? new([], [], [], null, null, null, null, WorkTracks.DefaultDays);
         _snap = kept with { ConfigErrors = configErrors, Error = failure ?? "GitHub request failed" };
     }
 
@@ -162,28 +180,21 @@ public sealed class WorkTracksMonitor : BackgroundService
             || message.Contains("RATE_LIMITED", StringComparison.Ordinal));
 
     /// <summary>
-    /// What /api/work/tracks sends: nothing but enabled = false without a widget; otherwise the last snapshot cut to the
-    /// repositories the widgets list now (labels and project numbers as they are now), and without the HANDOFF.md lines
-    /// unless a widget shows them. Never calls GitHub.
+    /// What /api/work/tracks sends: nothing but enabled = false without a widget; otherwise the last snapshot, without
+    /// the repositories in no section unless a widget shows "Other", and without the HANDOFF.md lines unless a widget shows
+    /// them. Each widget groups the repositories into its own sections and cuts to its own window. Never calls GitHub.
     /// </summary>
     public object ForPhone(AgentConfig cfg)
     {
         var now = _time.GetUtcNow().ToUnixTimeMilliseconds();
         if (!WorkTracks.WidgetWanted(cfg)) return new { enabled = false, now, snapshot = (WorkTracksSnapshot?)null };
-        var (repos, errors) = WorkTracks.Repos(cfg);
+        var (_, listed, errors) = WorkTracks.Sections(cfg);
         if (_snap is not { } s) return new { enabled = true, now, snapshot = (WorkTracksSnapshot?)null, configErrors = errors };
-        var current = repos.ToDictionary(r => r.FullName, StringComparer.OrdinalIgnoreCase);
+        var isListed = new HashSet<string>(listed, StringComparer.OrdinalIgnoreCase);
+        var other = WorkTracks.OtherWanted(cfg);
         var handoff = WorkTracks.HandoffWanted(cfg);
-        var shown = s.Repos.Where(r => current.ContainsKey(r.Repo)).Select(r =>
-        {
-            var c = current[r.Repo];
-            return r with
-            {
-                Label = c.Label,
-                Project = c.Project,
-                Branches = handoff ? r.Branches : r.Branches.Select(b => b with { Handoff = null }).ToList(),
-            };
-        }).OrderBy(r => r.Project ?? int.MaxValue).ThenBy(r => r.Label, StringComparer.OrdinalIgnoreCase).ToList();
+        var shown = s.Repos.Where(r => other || isListed.Contains(r.Repo))
+            .Select(r => handoff ? r : r with { Branches = r.Branches.Select(b => b with { Handoff = null }).ToList() }).ToList();
         return new { enabled = true, now, snapshot = s with { Repos = shown, ConfigErrors = errors }, configErrors = errors };
     }
 

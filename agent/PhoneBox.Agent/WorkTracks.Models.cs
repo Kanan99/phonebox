@@ -3,47 +3,47 @@ using System.Text.RegularExpressions;
 
 namespace PhoneBox.Agent;
 
-/// <summary>One repository a Work tracks widget lists: "owner/name | main | Display name | project#".</summary>
-public sealed record WorkTracksRepo(string Owner, string Name, string Main, string Label, int? Project)
-{
-    public string FullName => Owner + "/" + Name;
-}
-
-/// <summary>One line of a widget's repository list, parsed; Error says why a line could not be used (it is shown, not dropped).</summary>
-public sealed record WorkTracksRepoLine(string Text, WorkTracksRepo? Repo, string? Error);
+/// <summary>A named group of repositories a Work tracks widget shows together ("DFC: owner/a, owner/b").</summary>
+public sealed record WorkTracksSection(string Name, IReadOnlyList<string> Repos);
 
 /// <summary>
-/// One branch pushed recently. Ahead / Behind: against the repository's main branch, null when GitHub could not compare
-/// them (unrelated histories). LastCommitAt: the tip commit's date (GitHub keeps no push time on a ref). Handoff: the first
-/// lines of HANDOFF.md on that branch, null when the branch has none (or a widget turned the lines off).
+/// One branch with commits in the window. Ahead / Behind: against the repository's default branch, null when GitHub could
+/// not compare them (unrelated histories, or Ref.compare is off). LastCommitAt: the tip commit's date (GitHub keeps no
+/// push time on a branch). Handoff: the first lines of HANDOFF.md on that branch, null when it has none (or no widget
+/// shows them).
 /// </summary>
 public sealed record WorkTrack(string Name, long LastCommitAt, int? Ahead, int? Behind, string Subject,
-    IReadOnlyList<string> Tasks, IReadOnlyList<string>? Handoff, bool Stale);
+    IReadOnlyList<string> Tasks, IReadOnlyList<string>? Handoff);
 
-/// <summary>More: the list was cut at the branch cap while it may still hold branches in the window.</summary>
-public sealed record WorkTracksRepoState(string Repo, string Label, int? Project, string Main,
-    IReadOnlyList<WorkTrack> Branches, bool More, string? Error);
+/// <summary>
+/// One repository: its default branch, last push, and its branches in the window (newest first). Hidden: branches in the
+/// window left out by the per-repository cap. More: GitHub listed only the first 100 branches, so a recent one may be
+/// missing. Error: why GitHub could not return it (renamed, no access).
+/// </summary>
+public sealed record WorkTracksRepoState(string Repo, string? Main, long? PushedAt, IReadOnlyList<WorkTrack> Branches,
+    int Hidden, bool More, string? Error);
 
 public sealed record WorkTracksRate(int Limit, int Remaining, int Cost, long ResetAt);
 
 /// <summary>
-/// The last poll's result. ConfigErrors: the widget lines that could not be used. Notes: what the agent left out and why
-/// (a GraphQL field GitHub did not know, the repository cap). Error: why the last poll failed (the lists are then the
-/// previous poll's).
+/// The last poll's result. Viewer: the GitHub account gh is signed in as. Days: the window polled (the largest any widget
+/// asks for; each widget cuts to its own). ConfigErrors: section lines that could not be used. Notes: what the agent left
+/// out and why. Error: why the last poll failed (the lists are then the previous poll's).
 /// </summary>
 public sealed record WorkTracksSnapshot(IReadOnlyList<WorkTracksRepoState> Repos, IReadOnlyList<string> ConfigErrors,
-    IReadOnlyList<string> Notes, long? UpdatedAt, string? Error, WorkTracksRate? Rate);
+    IReadOnlyList<string> Notes, long? UpdatedAt, string? Error, WorkTracksRate? Rate, string? Viewer, int Days);
 
-/// <summary>The rules of the Work tracks widget that need no network: the repository lines, task ids, HANDOFF.md lines.</summary>
+/// <summary>The rules of the Work tracks widget that need no network: section lines, the window, task ids, HANDOFF.md lines.</summary>
 public static partial class WorkTracks
 {
     public const string WidgetType = "worktracks";
-    internal const int MaxRepos = 10;
+    internal const int MaxListed = 30;
+    internal const int DefaultDays = 30;
+    internal const int MaxDays = 90;
     internal const int HandoffLines = 8;
     internal const int HandoffLineChars = 160;
     internal const int SubjectChars = 200;
-    internal static readonly TimeSpan Window = TimeSpan.FromDays(7);
-    internal static readonly TimeSpan StaleAfter = TimeSpan.FromHours(24);
+    internal const int SectionNameChars = 24;
 
     // GitHub's own rules: an owner is letters, digits and single hyphens (39 at most); a repository name letters, digits, ".", "_", "-"
     [GeneratedRegex(@"^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$")]
@@ -56,76 +56,85 @@ public static partial class WorkTracks
     [GeneratedRegex(@"(?<![A-Za-z0-9])(?:RL|DEP|D|X)-[0-9]{1,4}(?![0-9])")]
     private static partial Regex TaskRegex();
 
-    /// <summary>
-    /// "owner/name | main | Display name | project#". Only owner/name is required: main defaults to "main", the display name
-    /// to the repository's name. Null for an empty line or a "#" comment.
-    /// </summary>
-    public static WorkTracksRepoLine? ParseRepoLine(string? raw)
+    /// <summary>"owner/name" as GitHub allows it.</summary>
+    public static bool ValidRepo(string? text)
     {
-        var text = (raw ?? "").Trim();
-        if (text.Length == 0 || text.StartsWith('#')) return null;
-        WorkTracksRepoLine Bad(string why) => new(text, null, why);
-        var parts = text.Split('|').Select(p => p.Trim()).ToArray();
-        if (parts.Length > 4) return Bad("too many '|' fields (owner/name | main | name | project#)");
-        var slash = parts[0].Split('/');
-        if (slash.Length != 2 || !OwnerRegex().IsMatch(slash[0]) || !RepoNameRegex().IsMatch(slash[1]) || slash[1] is "." or "..")
-            return Bad("not an owner/name GitHub repository");
-        var main = parts.Length > 1 && parts[1].Length > 0 ? parts[1] : "main";
-        if (!ValidBranch(main)) return Bad($"'{main}' is not a usable branch name");
-        var label = parts.Length > 2 && parts[2].Length > 0 ? parts[2] : slash[1];
-        if (label.Length > 40) label = label[..40];
-        int? project = null;
-        if (parts.Length > 3 && parts[3].Length > 0)
-        {
-            if (!int.TryParse(parts[3], System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var n) || n > 999)
-                return Bad($"project '{parts[3]}' is not a number from 0 to 999");
-            project = n;
-        }
-        return new(text, new(slash[0], slash[1], main, label, project), null);
+        var parts = (text ?? "").Split('/');
+        return parts.Length == 2 && OwnerRegex().IsMatch(parts[0]) && RepoNameRegex().IsMatch(parts[1]) && parts[1] is not ("." or "..");
     }
 
     /// <summary>
-    /// A branch name git accepts that is also safe inside a GraphQL revision expression ("main:PLAN.md"): no ":", no
-    /// spaces or control characters, no "..", not starting with "-" or "/".
+    /// "Name: owner/a, owner/b" (commas or spaces between repositories). Null for an empty line or a "#" comment. Error
+    /// names the part that could not be used; the usable repositories of the line are kept.
     /// </summary>
-    internal static bool ValidBranch(string b) =>
-        b.Length is > 0 and <= 200 && !b.StartsWith('-') && !b.StartsWith('/') && !b.EndsWith('/') && !b.EndsWith(".lock", StringComparison.Ordinal)
-        && !b.Contains("..", StringComparison.Ordinal) && !b.Contains("//", StringComparison.Ordinal) && !b.Contains("@{", StringComparison.Ordinal)
-        && b.All(c => c > ' ' && c != 0x7f && c is not (':' or '~' or '^' or '?' or '*' or '[' or '\\'));
+    public static (WorkTracksSection? Section, string? Error)? ParseSectionLine(string? raw)
+    {
+        var text = (raw ?? "").Trim();
+        if (text.Length == 0 || text.StartsWith('#')) return null;
+        var colon = text.IndexOf(':');
+        if (colon <= 0) return (null, $"{Cut(text, 60)}: write it as 'Section name: owner/repo, owner/repo'");
+        var name = Cut(text[..colon].Trim(), SectionNameChars);
+        if (name.Length == 0) return (null, $"{Cut(text, 60)}: the section has no name");
+        var tokens = text[(colon + 1)..].Split([',', ' ', '\t'], StringSplitOptions.RemoveEmptyEntries);
+        var bad = tokens.Where(t => !ValidRepo(t)).ToList();
+        var repos = tokens.Where(ValidRepo).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        return (new(name, repos), bad.Count == 0 ? null : $"{name}: not an owner/repo: {string.Join(", ", bad.Select(b => Cut(b, 40)))}");
+    }
 
-    /// <summary>The repository lines of the enabled Work tracks widgets (a "lines" option, or one text with a line per repository).</summary>
+    /// <summary>The section lines of the enabled Work tracks widgets (a "lines" option, or one text with a line per section).</summary>
     internal static IEnumerable<string> RawLines(AgentConfig cfg) =>
-        cfg.Widgets(enabledPagesOnly: true).Where(w => w.Type == WidgetType).SelectMany(w => w.Opt("repos") switch
+        Widgets(cfg).SelectMany(w => w.Opt("sections") switch
         {
             { ValueKind: JsonValueKind.Array } a => a.EnumerateArray().Where(e => e.ValueKind == JsonValueKind.String).Select(e => e.GetString() ?? ""),
             { ValueKind: JsonValueKind.String } s => (s.GetString() ?? "").Split('\n'),
             _ => [],
         });
 
+    private static IEnumerable<WidgetConfig> Widgets(AgentConfig cfg) => cfg.Widgets(enabledPagesOnly: true).Where(w => w.Type == WidgetType);
+
     /// <summary>
-    /// The repositories to poll: every enabled widget's lines, the first mention of a repository winning, at most
-    /// <see cref="MaxRepos"/>. Errors: the lines that could not be used, and the repositories over the cap.
+    /// The sections of every enabled widget, and the repositories they list (each once, at most <see cref="MaxListed"/>).
+    /// A repository in two sections stays in the first and is reported. Errors are shown on the widget, never dropped.
     /// </summary>
-    internal static (List<WorkTracksRepo> Repos, List<string> Errors) Repos(AgentConfig cfg)
+    internal static (List<WorkTracksSection> Sections, List<string> Listed, List<string> Errors) Sections(AgentConfig cfg)
     {
-        var repos = new List<WorkTracksRepo>();
+        var sections = new List<WorkTracksSection>();
         var errors = new List<string>();
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var line in RawLines(cfg).Select(ParseRepoLine).OfType<WorkTracksRepoLine>())
+        var owner = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var listed = new List<string>();
+        foreach (var parsed in RawLines(cfg).Select(ParseSectionLine).OfType<(WorkTracksSection? Section, string? Error)>())
         {
-            if (line.Repo is not { } r) { errors.Add($"{line.Text}: {line.Error}"); continue; }
-            if (!seen.Add(r.FullName)) continue;
-            if (repos.Count == MaxRepos) { errors.Add($"{r.FullName}: not polled, only the first {MaxRepos} repositories are"); continue; }
-            repos.Add(r);
+            if (parsed.Error is { } e) errors.Add(e);
+            if (parsed.Section is not { } s) continue;
+            var kept = new List<string>();
+            foreach (var r in s.Repos)
+            {
+                if (owner.TryGetValue(r, out var first))
+                {
+                    if (!string.Equals(first, s.Name, StringComparison.OrdinalIgnoreCase)) errors.Add($"{r} is in {first} and {s.Name}: shown in {first}");
+                    continue;
+                }
+                if (listed.Count == MaxListed) { errors.Add($"{r}: not polled, only {MaxListed} listed repositories are"); continue; }
+                owner[r] = s.Name;
+                listed.Add(r);
+                kept.Add(r);
+            }
+            sections.Add(s with { Repos = kept });
         }
-        return (repos, errors);
+        return (sections, listed, errors);
     }
 
-    internal static bool WidgetWanted(AgentConfig cfg) => cfg.Widgets(enabledPagesOnly: true).Any(w => w.Type == WidgetType);
+    internal static bool WidgetWanted(AgentConfig cfg) => Widgets(cfg).Any();
 
-    /// <summary>An enabled Work tracks widget shows the HANDOFF.md lines (on by default).</summary>
-    internal static bool HandoffWanted(AgentConfig cfg) =>
-        cfg.Widgets(enabledPagesOnly: true).Any(w => w.Type == WidgetType && w.Bool("handoff") != false);
+    /// <summary>The window to poll: the longest any enabled widget asks for (1 to 90 days, 30 by default).</summary>
+    internal static int Days(AgentConfig cfg) =>
+        Widgets(cfg).Select(w => Math.Clamp(w.Int("days") ?? DefaultDays, 1, MaxDays)).DefaultIfEmpty(DefaultDays).Max();
+
+    /// <summary>An enabled widget shows the HANDOFF.md lines (on by default).</summary>
+    internal static bool HandoffWanted(AgentConfig cfg) => Widgets(cfg).Any(w => w.Bool("handoff") != false);
+
+    /// <summary>An enabled widget shows the active repositories that are in none of its sections (on by default).</summary>
+    internal static bool OtherWanted(AgentConfig cfg) => Widgets(cfg).Any(w => w.Bool("other") != false);
 
     /// <summary>The task ids in a text, in order of appearance, each once.</summary>
     public static IEnumerable<string> TaskIds(string? text) =>

@@ -8,7 +8,7 @@ public sealed class WorkTracksTests : IDisposable
 {
     // what Results.Json uses for the endpoint
     private static readonly JsonSerializerOptions Web = new(JsonSerializerDefaults.Web);
-    private static readonly DateTimeOffset Now = DateTimeOffset.Parse("2026-12-01T12:00:00Z");
+    private static readonly DateTimeOffset Now = DateTimeOffset.Parse("2026-12-02T12:00:00Z");
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "pb-worktracks-" + Guid.NewGuid().ToString("N"));
     private readonly FakeTime _time = new(Now);
 
@@ -19,65 +19,86 @@ public sealed class WorkTracksTests : IDisposable
         try { Directory.Delete(_dir, true); } catch { }
     }
 
-    // ---------------------------------------------------------------- repository lines
+    // ---------------------------------------------------------------- section lines
 
     [Fact]
-    public void AFullLineGivesEveryField()
+    public void ASectionLineGivesItsNameAndRepositories()
     {
-        var line = WorkTracks.ParseRepoLine("  Kanan99/sim-rl | develop | Sim + RL | 1 ")!;
-        Assert.Null(line.Error);
-        Assert.Equal(new WorkTracksRepo("Kanan99", "sim-rl", "develop", "Sim + RL", 1), line.Repo);
-    }
-
-    [Fact]
-    public void OnlyTheRepositoryIsRequired()
-    {
-        var repo = WorkTracks.ParseRepoLine("Kanan99/gimbal.sim")!.Repo!;
-        Assert.Equal(("main", "gimbal.sim", (int?)null), (repo.Main, repo.Label, repo.Project));
+        var (section, error) = WorkTracks.ParseSectionLine(" BML: Kanan99/mujoco_net_tow, DevResearching/nav  Kanan99/gimbal-for-fun- ")!.Value;
+        Assert.Null(error);
+        Assert.Equal("BML", section!.Name);
+        Assert.Equal(["Kanan99/mujoco_net_tow", "DevResearching/nav", "Kanan99/gimbal-for-fun-"], section.Repos);
     }
 
     [Theory]
     [InlineData("")]
     [InlineData("   ")]
-    [InlineData("# a comment")]
-    public void EmptyLinesAndCommentsAreSkipped(string line) => Assert.Null(WorkTracks.ParseRepoLine(line));
+    [InlineData("# PhD: later")]
+    public void EmptyLinesAndCommentsAreSkipped(string line) => Assert.Null(WorkTracks.ParseSectionLine(line));
 
     [Theory]
-    [InlineData("sim-rl")]
-    [InlineData("a/b/c")]
-    [InlineData("-bad/repo")]
-    [InlineData("owner/..")]
-    [InlineData("owner/re po")]
-    [InlineData("owner/repo | ma:in")]
-    [InlineData("owner/repo | main..x")]
-    [InlineData("owner/repo | -main")]
-    [InlineData("owner/repo | main | x | one")]
-    [InlineData("owner/repo | main | x | 1000")]
-    [InlineData("owner/repo | main | x | 1 | extra")]
-    public void ABadLineIsReportedNotDropped(string text)
+    [InlineData("Kanan99/a, Kanan99/b")]
+    [InlineData(": Kanan99/a")]
+    public void ALineWithoutASectionNameIsReported(string line)
     {
-        var line = WorkTracks.ParseRepoLine(text)!;
-        Assert.Null(line.Repo);
-        Assert.False(string.IsNullOrEmpty(line.Error));
+        var (section, error) = WorkTracks.ParseSectionLine(line)!.Value;
+        Assert.Null(section);
+        Assert.False(string.IsNullOrEmpty(error));
     }
 
     [Fact]
-    public void ReposAreJoinedAcrossWidgetsOnceEachAndCapped()
+    public void BadRepositoriesAreReportedAndTheRestKept()
     {
-        var lines = Enumerable.Range(0, 12).Select(i => $"o/r{i}").Prepend("O/R0 | dev").Append("not a repo").ToArray();
-        var (store, _) = Start(lines);
-        var (repos, errors) = WorkTracks.Repos(store.Get());
-        Assert.Equal(WorkTracks.MaxRepos, repos.Count);
-        Assert.Equal("dev", repos[0].Main); // the first mention wins, case-insensitively
-        Assert.Contains(errors, e => e.StartsWith("not a repo:"));
-        Assert.Contains(errors, e => e.StartsWith("o/r10:") && e.Contains("first 10"));
+        var (section, error) = WorkTracks.ParseSectionLine("PhD: Kanan99/PhD_Asiou, not-a-repo, a/b/c, -x/y")!.Value;
+        Assert.Equal(["Kanan99/PhD_Asiou"], section!.Repos);
+        Assert.Contains("not-a-repo", error);
+        Assert.Contains("a/b/c", error);
+        Assert.Contains("-x/y", error);
+    }
+
+    [Fact]
+    public void AnEmptySectionIsKept()
+    {
+        var (section, error) = WorkTracks.ParseSectionLine("PhD:")!.Value;
+        Assert.Null(error);
+        Assert.Empty(section!.Repos);
+    }
+
+    [Fact]
+    public void ARepositoryInTwoSectionsStaysInTheFirst()
+    {
+        var (store, _) = Start(["DFC: Kanan99/a, Kanan99/b", "BML: kanan99/A, Kanan99/c", "DFC: Kanan99/d"]);
+        var (sections, listed, errors) = WorkTracks.Sections(store.Get());
+        Assert.Equal(["Kanan99/a", "Kanan99/b", "Kanan99/c", "Kanan99/d"], listed);
+        Assert.Equal(["Kanan99/c"], sections[1].Repos);
+        Assert.Contains(errors, e => e.Contains("in DFC and BML"));
+    }
+
+    [Fact]
+    public void ListedRepositoriesAreCapped()
+    {
+        var (store, _) = Start(["Big: " + string.Join(", ", Enumerable.Range(0, 33).Select(i => $"o/r{i}"))]);
+        var (_, listed, errors) = WorkTracks.Sections(store.Get());
+        Assert.Equal(WorkTracks.MaxListed, listed.Count);
+        Assert.Equal(3, errors.Count);
+    }
+
+    [Theory]
+    [InlineData(null, 30)]
+    [InlineData(7, 7)]
+    [InlineData(500, 90)]
+    [InlineData(0, 1)]
+    public void TheWindowIsClamped(int? days, int expected)
+    {
+        var (store, _) = Start(["S: o/r"], days: days);
+        Assert.Equal(expected, WorkTracks.Days(store.Get()));
     }
 
     [Fact]
     public void AWidgetOnADisabledPageIsNotPolled()
     {
-        var (store, monitor) = Start(["o/r"], pageEnabled: false);
-        Assert.Empty(WorkTracks.Repos(store.Get()).Repos);
+        var (store, monitor) = Start(["S: o/r"], pageEnabled: false);
+        Assert.Empty(WorkTracks.Sections(store.Get()).Listed);
         Assert.False(monitor.Due(woke: true));
     }
 
@@ -104,29 +125,138 @@ public sealed class WorkTracksTests : IDisposable
         Assert.Equal(WorkTracks.HandoffLineChars, WorkTracks.HandoffHead(new string('y', 500))![0].Length);
     }
 
-    // ---------------------------------------------------------------- the query
+    // ---------------------------------------------------------------- discovery
 
     [Fact]
-    public void NamesTravelAsVariablesNeverInTheQueryText()
+    public void DiscoveryAsksForTheViewersReposAndEveryListedOneByVariables()
     {
-        var repos = new[] { new WorkTracksRepo("Kanan99", "secret-name", "release/v2", "L", null) };
-        var (query, vars) = WorkTracksQuery.Build(repos, new());
-        Assert.DoesNotContain("Kanan99", query);
-        Assert.DoesNotContain("secret-name", query);
-        Assert.DoesNotContain("release/v2", query);
-        Assert.Equal(["o0=Kanan99", "n0=secret-name", "m0=release/v2"], vars.Select(v => v.Key + "=" + v.Value));
-        Assert.Contains("rateLimit", query);
-        Assert.Contains("compare(headRef:$m0)", query);
-        Assert.Contains("file(path:\"HANDOFF.md\")", query);
+        var (query, vars) = WorkTracksQuery.BuildDiscovery(["DevResearching/nav"]);
+        Assert.DoesNotContain("DevResearching", query);
+        Assert.DoesNotContain("\"nav\"", query);
+        Assert.Contains("viewer", query);
+        Assert.Contains("ownerAffiliations:[OWNER, ORGANIZATION_MEMBER]", query);
+        Assert.Contains("first:100", query);
+        Assert.Equal(["o0=DevResearching", "n0=nav"], vars.Select(v => v.Key + "=" + v.Value));
+        Assert.StartsWith("query {", WorkTracksQuery.BuildDiscovery([]).Query);
     }
 
     [Fact]
-    public void FieldsGitHubLacksAreLeftOut()
+    public void DiscoveryMergesTheViewersReposWithTheListedOnes()
     {
-        var (query, vars) = WorkTracksQuery.Build([new("o", "r", "main", "r", null)], new(Compare: false, Handoff: false));
-        Assert.DoesNotContain("compare", query);
-        Assert.DoesNotContain("HANDOFF", query);
-        Assert.DoesNotContain(vars, v => v.Key == "m0");
+        var found = WorkTracksQuery.ParseDiscovery(DiscoveryAnswer(), ["DevResearching/nav", "Kanan99/gone", "Kanan99/sim"]);
+        Assert.Equal("Kanan99", found.Viewer);
+        var byName = found.Repos.ToDictionary(r => r.Repo);
+        Assert.Equal(["Kanan99/sim", "Kanan99/old", "Kanan99/archived", "DevResearching/nav", "Kanan99/gone"], found.Repos.Select(r => r.Repo));
+        Assert.Equal("Could not resolve to a Repository with the name 'Kanan99/gone'.", byName["Kanan99/gone"].Error);
+        Assert.Equal("develop", byName["DevResearching/nav"].Main);
+        Assert.Equal(new WorkTracksRate(5000, 4990, 1, DateTimeOffset.Parse("2026-12-02T12:40:00Z").ToUnixTimeMilliseconds()), found.Rate);
+    }
+
+    [Fact]
+    public void ChoosingKeepsActiveAndListedReposAndEveryRecentBranch()
+    {
+        var found = WorkTracksQuery.ParseDiscovery(DiscoveryAnswer(), ["DevResearching/nav", "Kanan99/gone"]);
+        var picks = WorkTracksQuery.Choose(found.Repos, ["DevResearching/nav", "Kanan99/gone"], Now, 30);
+        // old (pushed 40 days ago) and archived are not listed: left out; nav and gone are listed: kept
+        Assert.Equal(["Kanan99/sim", "DevResearching/nav", "Kanan99/gone"], picks.Select(p => p.Repo.Repo));
+        // GitHub listed them oldest first; the 45-day-old branch and main itself are left out
+        Assert.Equal(["claude/new", "feat/RL-14", "fix/DEP-03"], picks[0].Branches);
+        Assert.Empty(picks[1].Branches); // nav: listed, no recent branch
+    }
+
+    [Fact]
+    public void AShorterWindowDropsOlderBranches()
+    {
+        var found = WorkTracksQuery.ParseDiscovery(DiscoveryAnswer(), []);
+        var picks = WorkTracksQuery.Choose(found.Repos, [], Now, 1);
+        Assert.Equal(["claude/new", "feat/RL-14"], picks.Single().Branches);
+    }
+
+    [Fact]
+    public void BranchesAreCappedPerRepositoryAndInAll()
+    {
+        var many = Enumerable.Range(0, 25).Select(i => ($"b{i}", Now.AddHours(-i))).ToList();
+        var repos = Enumerable.Range(0, 8).Select(i => new WorkTracksQuery.RepoInfo($"o/r{i}", "main", Now.AddHours(-i), false, many, false, null)).ToList();
+        var picks = WorkTracksQuery.Choose(repos, [], Now, 30);
+        Assert.Equal(WorkTracksQuery.MaxBranchesPerRepo, picks[0].Branches.Count);
+        Assert.Equal(5, picks[0].Hidden);
+        Assert.Equal(WorkTracksQuery.MaxBranches, picks.Sum(p => p.Branches.Count));
+        // 7 repositories × 20 = 140: the last one gets the 10 left of the 150, the other 15 of its branches are hidden
+        Assert.Equal((10, 15), (picks[7].Branches.Count, picks[7].Hidden));
+    }
+
+    [Fact]
+    public void ACutBranchListIsFlagged()
+    {
+        var found = WorkTracksQuery.ParseDiscovery(DiscoveryAnswer(), []);
+        Assert.True(found.Repos.Single(r => r.Repo == "Kanan99/sim").More); // totalCount 140 > 4 listed
+    }
+
+    // ---------------------------------------------------------------- details
+
+    [Fact]
+    public void DetailsAskOnlyForPickedBranchesByVariables()
+    {
+        var picks = Picks();
+        var (query, vars) = WorkTracksQuery.BuildDetails(picks, new());
+        Assert.DoesNotContain("feat/RL-14", query);
+        Assert.DoesNotContain("Kanan99", query);
+        Assert.Contains("d0: repository", query);
+        Assert.DoesNotContain("d1: repository", query); // nav has no picked branch
+        Assert.Contains(vars, v => v.Key == "r0_1" && v.Value == "refs/heads/feat/RL-14");
+        Assert.Contains("compare(headRef:$m0)", query);
+        Assert.Contains("file(path:\"HANDOFF.md\")", query);
+        var (bare, bareVars) = WorkTracksQuery.BuildDetails(picks, new(Compare: false, Handoff: false));
+        Assert.DoesNotContain("compare", bare);
+        Assert.DoesNotContain("HANDOFF", bare);
+        Assert.DoesNotContain(bareVars, v => v.Key == "m0");
+    }
+
+    [Fact]
+    public void DetailsAreReadWithAheadBehindSwapped()
+    {
+        var (repos, rate) = WorkTracksQuery.ParseDetails(DetailsAnswer(), Picks());
+        var sim = repos[0];
+        Assert.Null(sim.Error);
+        Assert.True(sim.More);
+        // claude/new was deleted between the two requests: left out
+        Assert.Equal(["feat/RL-14", "fix/DEP-03"], sim.Branches.Select(b => b.Name));
+        var b = sim.Branches[0];
+        Assert.Equal((3, 1), (b.Ahead!.Value, b.Behind!.Value)); // compare(): aheadBy 1 = default branch ahead = branch behind
+        Assert.Equal(["RL-14", "X-02"], b.Tasks); // its own three commits; D-9 is a main commit further down
+        Assert.Equal(["# HANDOFF", "Next: eval vs. SITL baseline"], b.Handoff);
+        Assert.Null(sim.Branches[1].Handoff); // its "Could not resolve file" error is not a repository error
+        Assert.Equal("DevResearching/nav", repos[1].Repo);
+        Assert.Empty(repos[1].Branches);
+        Assert.Equal(3, rate!.Cost);
+    }
+
+    [Fact]
+    public void ARepositoryWhoseBranchesFailedSaysSo()
+    {
+        var json = Data(new JsonObject { ["d0"] = null }, new JsonArray(new JsonObject
+        {
+            ["path"] = new JsonArray("d0"),
+            ["message"] = "Something went wrong while executing your query.",
+        }));
+        Assert.Equal("Something went wrong while executing your query.", WorkTracksQuery.ParseDetails(json, Picks()).Repos[0].Error);
+    }
+
+    [Fact]
+    public void WithoutDetailsEveryPickStillShows()
+    {
+        var (repos, rate) = WorkTracksQuery.ParseDetails(null, Picks());
+        Assert.Equal(2, repos.Count);
+        Assert.All(repos, r => Assert.Empty(r.Branches));
+        Assert.Null(rate);
+    }
+
+    [Fact]
+    public void AnAnswerWithoutDataThrowsGitHubsMessage()
+    {
+        var json = """{"errors":[{"message":"Field 'file' doesn't exist on type 'Commit'"}]}""";
+        var ex = Assert.Throws<InvalidOperationException>(() => WorkTracksQuery.ParseDetails(json, Picks()));
+        Assert.Equal("file", WorkTracksQuery.MissingField(ex.Message));
     }
 
     [Theory]
@@ -136,129 +266,68 @@ public sealed class WorkTracksTests : IDisposable
     [InlineData("Could not resolve to a Repository", null)]
     public void MissingFieldsAreRecognised(string message, string? field) => Assert.Equal(field, WorkTracksQuery.MissingField(message));
 
-    // ---------------------------------------------------------------- reading the answer
-
-    private static readonly WorkTracksRepo SimRl = new("Kanan99", "sim-rl", "main", "Sim", 1);
-    private static readonly WorkTracksRepo Gone = new("Kanan99", "gone", "main", "Gone", 2);
-
-    [Fact]
-    public void BranchesAreReadWithAheadBehindSwappedAndTheWindowApplied()
-    {
-        var result = WorkTracksQuery.Parse(Answer(), [SimRl, Gone], Now);
-        var repo = result.Repos[0];
-        Assert.Null(repo.Error);
-        Assert.False(repo.More);
-        // main itself and the 9-day-old branch are left out; newest first
-        Assert.Equal(["feat/RL-12-reward", "claude/old-ish"], repo.Branches.Select(b => b.Name));
-        var b = repo.Branches[0];
-        Assert.Equal((2, 5), (b.Ahead!.Value, b.Behind!.Value)); // compare(): aheadBy 5 = main ahead = branch behind
-        Assert.Equal("RL-12: shaped reward", b.Subject);
-        // the branch name and its own two commits; X-99 is in a main commit further down the history
-        Assert.Equal(["RL-12", "D-3"], b.Tasks);
-        Assert.Equal(["# Handoff", "Status: reward shaping done"], b.Handoff);
-        Assert.False(b.Stale);
-        Assert.True(repo.Branches[1].Stale);
-        Assert.Null(repo.Branches[1].Handoff); // no HANDOFF.md
-        Assert.Null(repo.Branches[1].Ahead);   // GitHub could not compare
-        Assert.Equal(["X-5"], repo.Branches[1].Tasks); // unknown comparison: the tip's subject only
-    }
-
-    [Fact]
-    public void ARepositoryGitHubCouldNotReturnGetsItsOwnError()
-    {
-        var result = WorkTracksQuery.Parse(Answer(), [SimRl, Gone], Now);
-        Assert.Equal("Could not resolve to a Repository with the name 'Kanan99/gone'.", result.Repos[1].Error);
-        Assert.Empty(result.Repos[1].Branches);
-        Assert.Equal(new WorkTracksRate(5000, 4990, 2, DateTimeOffset.Parse("2026-12-01T12:40:00Z").ToUnixTimeMilliseconds()), result.Rate);
-    }
-
-    [Fact]
-    public void ABranchWithoutHandoffIsNotAnError()
-    {
-        // what GitHub really answers for a branch with no HANDOFF.md (seen on Kanan99/phonebox): a null field plus an error
-        var json = Data(new JsonObject
-        {
-            ["r0"] = new JsonObject { ["refs"] = new JsonObject { ["totalCount"] = 1, ["nodes"] = new JsonArray(Ref("feat/x", Now.AddHours(-1))) } },
-        }, new JsonArray(new JsonObject
-        {
-            ["type"] = "NOT_FOUND",
-            ["path"] = new JsonArray("r0", "refs", "nodes", 0, "target", "handoff"),
-            ["message"] = "Could not resolve file for path 'HANDOFF.md'.",
-        }));
-        var repo = WorkTracksQuery.Parse(json, [SimRl], Now).Repos[0];
-        Assert.Null(repo.Error);
-        Assert.Equal("feat/x", Assert.Single(repo.Branches).Name);
-        Assert.Null(repo.Branches[0].Handoff);
-    }
-
-    [Fact]
-    public void AnErrorInsideARepositoryOtherThanHandoffIsStillShown()
-    {
-        var json = Data(new JsonObject { ["r0"] = new JsonObject { ["refs"] = null } }, new JsonArray(new JsonObject
-        {
-            ["path"] = new JsonArray("r0", "refs"),
-            ["message"] = "Something went wrong while executing your query.",
-        }));
-        Assert.Equal("Something went wrong while executing your query.", WorkTracksQuery.Parse(json, [SimRl], Now).Repos[0].Error);
-    }
-
-    [Theory]
-    [InlineData(2, true)]   // the cut list's last branch is 2 days old: more may be hidden
-    [InlineData(20, false)] // the last one is out of the window anyway
-    public void ACutListSaysSoOnlyWhenBranchesMayBeHidden(int lastDaysAgo, bool more)
-    {
-        var nodes = new JsonArray(Ref("a", Now.AddHours(-1)), Ref("b", Now.AddDays(-lastDaysAgo)));
-        var json = Data(new JsonObject { ["r0"] = new JsonObject { ["refs"] = new JsonObject { ["totalCount"] = 80, ["nodes"] = nodes } } });
-        Assert.Equal(more, WorkTracksQuery.Parse(json, [SimRl], Now).Repos[0].More);
-    }
-
-    [Fact]
-    public void AnUnsortedCutListAlsoSaysMore()
-    {
-        var nodes = new JsonArray(Ref("a", Now.AddDays(-20)), Ref("b", Now.AddHours(-1)));
-        var json = Data(new JsonObject { ["r0"] = new JsonObject { ["refs"] = new JsonObject { ["totalCount"] = 80, ["nodes"] = nodes } } });
-        Assert.True(WorkTracksQuery.Parse(json, [SimRl], Now).Repos[0].More);
-    }
-
-    [Fact]
-    public void AnAnswerWithoutDataThrowsGitHubsMessage()
-    {
-        var json = """{"errors":[{"message":"Field 'file' doesn't exist on type 'Commit'"}]}""";
-        var ex = Assert.Throws<InvalidOperationException>(() => WorkTracksQuery.Parse(json, [SimRl], Now));
-        Assert.Equal("file", WorkTracksQuery.MissingField(ex.Message));
-    }
-
     // ---------------------------------------------------------------- the monitor
 
     [Fact]
-    public async Task AFieldGitHubLacksIsDroppedAndTheQueryRepeated()
+    public async Task APollDiscoversThenAsksForDetails()
     {
-        var calls = new List<IReadOnlyList<string>>();
-        var (_, monitor) = Start(["Kanan99/sim-rl"], gh: (args, _) =>
-        {
-            calls.Add(args);
-            return Task.FromResult(calls.Count == 1
-                ? new WorkTracksMonitor.GhAnswer(1, """{"errors":[{"message":"Field 'file' doesn't exist on type 'Commit'"}]}""", "")
-                : new WorkTracksMonitor.GhAnswer(0, Answer(), ""));
-        });
+        var queries = new List<string>();
+        var (_, monitor) = Start(["BML: DevResearching/nav", "DFC: Kanan99/gone"], gh: Gh(queries));
         await monitor.PollAsync(CancellationToken.None);
-        Assert.Equal(2, calls.Count);
-        Assert.DoesNotContain("HANDOFF", calls[1][3]);
+        Assert.Equal(2, queries.Count);
+        Assert.Contains("viewer", queries[0]);
+        Assert.Contains("d0: repository", queries[1]);
         var snap = monitor.Raw!;
         Assert.Null(snap.Error);
-        Assert.Contains(snap.Notes, n => n.Contains("HANDOFF.md"));
+        Assert.Equal(("Kanan99", 30), (snap.Viewer, snap.Days));
+        Assert.Equal(["Kanan99/sim", "DevResearching/nav", "Kanan99/gone"], snap.Repos.Select(r => r.Repo));
+        Assert.Equal("Could not resolve to a Repository with the name 'Kanan99/gone'.", snap.Repos[2].Error);
         Assert.Equal(Now + WorkTracksMonitor.PollEvery, monitor.NextPoll);
-        // every value is passed with -f (a string, never "@file")
-        Assert.All(Enumerable.Range(0, calls[0].Count).Where(i => i >= 2 && i % 2 == 0), i => Assert.Equal("-f", calls[0][i]));
+    }
+
+    [Fact]
+    public async Task NothingRecentMeansOneRequest()
+    {
+        var queries = new List<string>();
+        var (_, monitor) = Start(["S: DevResearching/nav"], days: 1, gh: (args, _) =>
+        {
+            queries.Add(args[3]);
+            return Task.FromResult(new WorkTracksMonitor.GhAnswer(0, DiscoveryAnswer(onlyNav: true), ""));
+        });
+        await monitor.PollAsync(CancellationToken.None);
+        Assert.Single(queries);
+        Assert.Equal("DevResearching/nav", Assert.Single(monitor.Raw!.Repos).Repo);
+    }
+
+    [Fact]
+    public async Task AFieldGitHubLacksIsDroppedAndTheDetailsAskedAgain()
+    {
+        var queries = new List<string>();
+        var details = 0;
+        var (_, monitor) = Start(["S: DevResearching/nav"], gh: (args, _) =>
+        {
+            queries.Add(args[3]);
+            if (args[3].Contains("viewer")) return Task.FromResult(new WorkTracksMonitor.GhAnswer(0, DiscoveryAnswer(), ""));
+            return Task.FromResult(++details == 1
+                ? new WorkTracksMonitor.GhAnswer(1, """{"errors":[{"message":"Field 'file' doesn't exist on type 'Commit'"}]}""", "")
+                : new WorkTracksMonitor.GhAnswer(0, DetailsAnswer(), ""));
+        });
+        await monitor.PollAsync(CancellationToken.None);
+        Assert.Equal(3, queries.Count);
+        Assert.DoesNotContain("HANDOFF", queries[2]);
+        Assert.Contains(monitor.Raw!.Notes, n => n.Contains("HANDOFF.md"));
+        Assert.Null(monitor.Raw.Error);
     }
 
     [Fact]
     public async Task FailuresKeepTheLastListAndBackOff()
     {
         var fail = false;
-        var (_, monitor) = Start(["Kanan99/sim-rl"], gh: (_, _) => Task.FromResult(fail
-            ? new WorkTracksMonitor.GhAnswer(1, "", "error connecting to api.github.com\nmore")
-            : new WorkTracksMonitor.GhAnswer(0, Answer(), "")));
+        var queries = new List<string>();
+        var ok = Gh(queries);
+        var (_, monitor) = Start(["S: DevResearching/nav"], gh: (args, ct) => fail
+            ? Task.FromResult(new WorkTracksMonitor.GhAnswer(1, "", "error connecting to api.github.com\nmore"))
+            : ok(args, ct));
         await monitor.PollAsync(CancellationToken.None);
         fail = true;
         await monitor.PollAsync(CancellationToken.None);
@@ -272,7 +341,7 @@ public sealed class WorkTracksTests : IDisposable
     [Fact]
     public async Task AMissingGhIsAnErrorNotACrash()
     {
-        var (_, monitor) = Start(["Kanan99/sim-rl"], gh: (_, _) => throw new InvalidOperationException("Install and sign in to the GitHub CLI (gh) on this computer"));
+        var (_, monitor) = Start(["S: o/r"], gh: (_, _) => throw new InvalidOperationException("Install and sign in to the GitHub CLI (gh) on this computer"));
         await monitor.PollAsync(CancellationToken.None);
         Assert.StartsWith("Install and sign in", monitor.Raw!.Error);
     }
@@ -296,7 +365,7 @@ public sealed class WorkTracksTests : IDisposable
     [Fact]
     public async Task ARefreshWithinThirtySecondsDoesNotPollAgain()
     {
-        var (_, monitor) = Start(["Kanan99/sim-rl"], gh: (_, _) => Task.FromResult(new WorkTracksMonitor.GhAnswer(0, Answer(), "")));
+        var (_, monitor) = Start(["S: DevResearching/nav"], gh: Gh([]));
         Assert.True(monitor.Due(woke: false)); // never polled
         await monitor.PollAsync(CancellationToken.None);
         Assert.False(monitor.Due(woke: false));
@@ -311,7 +380,7 @@ public sealed class WorkTracksTests : IDisposable
     [Fact]
     public void WithoutAWidgetThePhoneGetsOnlyEnabledFalse()
     {
-        var (store, monitor) = Start(["o/r"], widget: false);
+        var (store, monitor) = Start(["S: o/r"], widget: false);
         var json = JsonSerializer.SerializeToNode(monitor.ForPhone(store.Get()), Web)!.AsObject();
         Assert.False((bool)json["enabled"]!);
         Assert.Null(json["snapshot"]);
@@ -320,24 +389,20 @@ public sealed class WorkTracksTests : IDisposable
     [Fact]
     public async Task HandoffLinesGoOutOnlyWhileAWidgetShowsThem()
     {
-        var (store, monitor) = Start(["Kanan99/sim-rl"], handoff: false, gh: (_, _) => Task.FromResult(new WorkTracksMonitor.GhAnswer(0, Answer(), "")));
+        var (store, monitor) = Start(["S: DevResearching/nav"], handoff: false, gh: Gh([]));
         await monitor.PollAsync(CancellationToken.None);
         var text = JsonSerializer.Serialize(monitor.ForPhone(store.Get()), Web);
-        Assert.Contains("feat/RL-12-reward", text);
-        Assert.DoesNotContain("reward shaping done", text);
+        Assert.Contains("feat/RL-14", text);
+        Assert.DoesNotContain("eval vs. SITL", text);
     }
 
     [Fact]
-    public async Task ARepositoryTakenOffTheListLeavesThePhoneAtOnce()
+    public async Task WithOtherOffOnlyListedRepositoriesGoOut()
     {
-        var (_, monitor) = Start(["Kanan99/sim-rl", "Kanan99/gone"], gh: (_, _) => Task.FromResult(new WorkTracksMonitor.GhAnswer(1, Answer(), "")));
+        var (store, monitor) = Start(["S: DevResearching/nav"], other: false, gh: Gh([]));
         await monitor.PollAsync(CancellationToken.None);
-        var (store2, _) = Start(["Kanan99/gone | main | Renamed | 7"]);
-        var snap = JsonSerializer.SerializeToNode(monitor.ForPhone(store2.Get()), Web)!["snapshot"]!;
-        var repos = snap["repos"]!.AsArray();
-        Assert.Single(repos);
-        Assert.Equal("Renamed", (string)repos[0]!["label"]!);
-        Assert.Equal(7, (int)repos[0]!["project"]!);
+        var repos = JsonSerializer.SerializeToNode(monitor.ForPhone(store.Get()), Web)!["snapshot"]!["repos"]!.AsArray();
+        Assert.Equal("DevResearching/nav", (string)Assert.Single(repos)!["repo"]!);
     }
 
     [Fact]
@@ -355,15 +420,21 @@ public sealed class WorkTracksTests : IDisposable
         var catalog = JsonNode.Parse(File.ReadAllText(path))!.AsArray();
         var entry = catalog.Single(w => (string?)w!["type"] == WorkTracks.WidgetType)!;
         var options = entry["options"]!.AsArray().ToDictionary(o => (string)o!["key"]!, o => (string)o!["type"]!);
-        Assert.Equal("lines", options["repos"]);
+        Assert.Equal("lines", options["sections"]);
+        Assert.Equal("number", options["days"]);
+        Assert.Equal("number", options["dimHours"]);
+        Assert.Equal("bool", options["other"]);
         Assert.Equal("bool", options["handoff"]);
     }
 
     // ---------------------------------------------------------------- fixtures
 
-    private (ConfigStore Store, WorkTracksMonitor Monitor) Start(string[] repos, bool widget = true, bool pageEnabled = true,
-        bool handoff = true, Func<IReadOnlyList<string>, CancellationToken, Task<WorkTracksMonitor.GhAnswer>>? gh = null)
+    private (ConfigStore Store, WorkTracksMonitor Monitor) Start(string[] sections, bool widget = true, bool pageEnabled = true,
+        bool handoff = true, bool other = true, int? days = null,
+        Func<IReadOnlyList<string>, CancellationToken, Task<WorkTracksMonitor.GhAnswer>>? gh = null)
     {
+        var options = new Dictionary<string, object> { ["sections"] = sections, ["handoff"] = handoff, ["other"] = other };
+        if (days is { } d) options["days"] = d;
         var json = JsonSerializer.Serialize(new
         {
             // the agent keeps one page on, so the widget's page is the second one
@@ -371,7 +442,7 @@ public sealed class WorkTracksTests : IDisposable
             {
                 new { id = "home", title = "Home", enabled = true, widgets = Array.Empty<object>() },
                 new { id = "p", title = "P", enabled = pageEnabled, widgets = widget
-                    ? new object[] { new { id = "t", type = "worktracks", x = 0, y = 0, w = 6, h = 6, options = new { repos, handoff } } } : [] },
+                    ? new object[] { new { id = "t", type = "worktracks", x = 0, y = 0, w = 6, h = 6, options } } : [] },
             },
         });
         var path = Path.Combine(_dir, Guid.NewGuid().ToString("N") + ".json");
@@ -381,19 +452,13 @@ public sealed class WorkTracksTests : IDisposable
         return (store, new WorkTracksMonitor(store, NullLogger<WorkTracksMonitor>.Instance, gh, _time));
     }
 
-    private static JsonObject Ref(string name, DateTimeOffset at, string subject = "work", int? aheadBy = null, int? behindBy = null,
-        string[]? history = null, string? handoff = null) => new()
-        {
-            ["name"] = name,
-            ["compare"] = aheadBy is null ? null : new JsonObject { ["aheadBy"] = aheadBy, ["behindBy"] = behindBy },
-            ["target"] = new JsonObject
-            {
-                ["committedDate"] = at.ToString("yyyy-MM-ddTHH:mm:ssZ"),
-                ["messageHeadline"] = subject,
-                ["history"] = new JsonObject { ["nodes"] = new JsonArray((history ?? [subject]).Select(s => (JsonNode)new JsonObject { ["messageHeadline"] = s }).ToArray()) },
-                ["handoff"] = handoff is null ? null : new JsonObject { ["object"] = new JsonObject { ["text"] = handoff, ["isBinary"] = false } },
-            },
-        };
+    /// <summary>gh answering the discovery request with <see cref="DiscoveryAnswer"/> and the details one with <see cref="DetailsAnswer"/>.</summary>
+    private static Func<IReadOnlyList<string>, CancellationToken, Task<WorkTracksMonitor.GhAnswer>> Gh(List<string> queries) => (args, _) =>
+    {
+        queries.Add(args[3]);
+        var discovery = args[3].Contains("viewer");
+        return Task.FromResult(new WorkTracksMonitor.GhAnswer(1, discovery ? DiscoveryAnswer() : DetailsAnswer(), ""));
+    };
 
     private static string Data(JsonObject data, JsonArray? errors = null)
     {
@@ -402,30 +467,98 @@ public sealed class WorkTracksTests : IDisposable
         return root.ToJsonString();
     }
 
-    /// <summary>sim-rl: main, a fresh branch 2 ahead / 5 behind, a 30-hour-old one, a 9-day-old one; "gone" not found.</summary>
-    private static string Answer() => Data(new JsonObject
-    {
-        ["rateLimit"] = new JsonObject { ["limit"] = 5000, ["cost"] = 2, ["remaining"] = 4990, ["resetAt"] = "2026-12-01T12:40:00Z" },
-        ["r0"] = new JsonObject
+    private static string Iso(DateTimeOffset at) => at.ToString("yyyy-MM-ddTHH:mm:ssZ");
+
+    private static JsonObject Repo(string name, DateTimeOffset pushed, string main = "main", (string Name, DateTimeOffset At)[]? branches = null,
+        int? total = null, bool archived = false) => new()
         {
+            ["nameWithOwner"] = name,
+            ["pushedAt"] = Iso(pushed),
+            ["isArchived"] = archived,
+            ["defaultBranchRef"] = new JsonObject { ["name"] = main },
             ["refs"] = new JsonObject
             {
-                ["totalCount"] = 4,
-                ["nodes"] = new JsonArray(
-                    Ref("main", Now.AddMinutes(-10), "merge X-1", 0, 0),
-                    Ref("feat/RL-12-reward", Now.AddHours(-2), "RL-12: shaped reward", aheadBy: 5, behindBy: 2,
-                        history: ["RL-12: shaped reward", "D-3 sensor stub", "X-99 shared interface on main"],
-                        handoff: "# Handoff\n\nStatus: reward shaping done\n"),
-                    Ref("claude/old-ish", Now.AddHours(-30), "X-5 wip", history: ["X-5 wip", "X-6 older"]),
-                    Ref("feat/ancient", Now.AddDays(-9), "RL-1")),
+                ["totalCount"] = total ?? (branches?.Length ?? 0),
+                ["nodes"] = new JsonArray((branches ?? []).Select(b => (JsonNode)new JsonObject
+                {
+                    ["name"] = b.Name,
+                    ["target"] = new JsonObject { ["committedDate"] = Iso(b.At) },
+                }).ToArray()),
             },
+        };
+
+    /// <summary>
+    /// The viewer's repositories: sim (main, branches 45 days / 5 days / 3 hours / 20 minutes old, listed oldest first, 140 in
+    /// all), old (pushed 40 days ago), archived; the listed nav (default branch "develop", nothing recent) and gone (not found).
+    /// </summary>
+    private static string DiscoveryAnswer(bool onlyNav = false)
+    {
+        var sim = Repo("Kanan99/sim", Now.AddMinutes(-20), branches:
+        [
+            ("feat/ancient", Now.AddDays(-45)), ("main", Now.AddHours(-1)), ("fix/DEP-03", Now.AddDays(-5)),
+            ("feat/RL-14", Now.AddHours(-3)), ("claude/new", Now.AddMinutes(-20)),
+        ], total: 140);
+        var data = new JsonObject
+        {
+            ["rateLimit"] = new JsonObject { ["limit"] = 5000, ["cost"] = 1, ["remaining"] = 4990, ["resetAt"] = "2026-12-02T12:40:00Z" },
+            ["viewer"] = new JsonObject
+            {
+                ["login"] = "Kanan99",
+                ["repositories"] = new JsonObject { ["nodes"] = onlyNav ? new JsonArray() : new JsonArray(sim,
+                    Repo("Kanan99/old", Now.AddDays(-40), branches: [("main", Now.AddDays(-40))]),
+                    Repo("Kanan99/archived", Now.AddDays(-2), archived: true)) },
+            },
+            ["l0"] = Repo("DevResearching/nav", Now.AddDays(-50), main: "develop", branches: [("develop", Now.AddDays(-50))]),
+        };
+        var errors = new JsonArray();
+        if (!onlyNav)
+        {
+            data["l1"] = null;
+            errors.Add(new JsonObject
+            {
+                ["type"] = "NOT_FOUND",
+                ["path"] = new JsonArray("l1"),
+                ["message"] = "Could not resolve to a Repository with the name 'Kanan99/gone'.",
+            });
+        }
+        return Data(data, errors);
+    }
+
+    private static List<WorkTracksQuery.Pick> Picks()
+    {
+        var found = WorkTracksQuery.ParseDiscovery(DiscoveryAnswer(), ["DevResearching/nav"]);
+        return WorkTracksQuery.Choose(found.Repos, ["DevResearching/nav"], Now, 30);
+    }
+
+    private static JsonObject Detail(DateTimeOffset at, string subject, int? aheadBy = null, int? behindBy = null, string[]? history = null,
+        string? handoff = null) => new()
+        {
+            ["compare"] = aheadBy is null ? null : new JsonObject { ["aheadBy"] = aheadBy, ["behindBy"] = behindBy },
+            ["target"] = new JsonObject
+            {
+                ["committedDate"] = Iso(at),
+                ["messageHeadline"] = subject,
+                ["history"] = new JsonObject { ["nodes"] = new JsonArray((history ?? [subject]).Select(s => (JsonNode)new JsonObject { ["messageHeadline"] = s }).ToArray()) },
+                ["handoff"] = handoff is null ? null : new JsonObject { ["object"] = new JsonObject { ["text"] = handoff, ["isBinary"] = false } },
+            },
+        };
+
+    /// <summary>The details of sim's picked branches: claude/new deleted meanwhile (null), feat/RL-14, fix/DEP-03 without HANDOFF.md.</summary>
+    private static string DetailsAnswer() => Data(new JsonObject
+    {
+        ["rateLimit"] = new JsonObject { ["limit"] = 5000, ["cost"] = 3, ["remaining"] = 4987, ["resetAt"] = "2026-12-02T12:40:00Z" },
+        ["d0"] = new JsonObject
+        {
+            ["b0"] = null,
+            ["b1"] = Detail(Now.AddHours(-3), "RL-14: curriculum stages", aheadBy: 1, behindBy: 3,
+                history: ["RL-14: curriculum stages", "X-02 bump obs schema", "wip", "D-9 on main"], handoff: "# HANDOFF\n\nNext: eval vs. SITL baseline\n"),
+            ["b2"] = Detail(Now.AddDays(-5), "DEP-03 retry param fetch", aheadBy: 6, behindBy: 2),
         },
-        ["r1"] = null,
     }, new JsonArray(new JsonObject
     {
         ["type"] = "NOT_FOUND",
-        ["path"] = new JsonArray("r1"),
-        ["message"] = "Could not resolve to a Repository with the name 'Kanan99/gone'.",
+        ["path"] = new JsonArray("d0", "b2", "target", "handoff"),
+        ["message"] = "Could not resolve file for path 'HANDOFF.md'.",
     }));
 
     private sealed class FakeTime(DateTimeOffset now) : TimeProvider
