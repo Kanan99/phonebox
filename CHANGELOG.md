@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Sentry: a paired Android phone becomes a motion camera and sensor while the computer runs (off by default, **Settings
+  › General › Sentry**). Armed from its **Sentry** widget, another phone's or the agent's API, it sends a still photo on
+  motion or on request, a tamper alert when it is moved, and its light, proximity and battery readings. The agent keeps
+  each phone's armed state, its event log and its latest photos in an owner-only `sentry` folder next to the settings
+  (bounded, oldest first; **Forget** deletes a phone's), shows a notification on the panels (not waking the screen
+  during the night screen's hours), and offers the rule triggers **Sentry sees motion** and **a Sentry phone is
+  moved**. Phones send and command only as the device their own key proves; the webhook key and the old shared Wi-Fi
+  key open none of it. Guide: [docs/SENTRY.md](docs/SENTRY.md).
+- Sentry: optional MQTT, on the broker in **Settings › General › MQTT**: each phone's state (retained), events, photos
+  and sensor readings (at most once a minute) under `phonebox/sentry/<device>/…`, and `arm`, `disarm` and `snapshot`
+  commands on `…/<device>/cmd` (retained commands are ignored). Both off by default; for Home Assistant see the guide.
+
 - Security: each phone now has a Wi-Fi key of its own, revocable one by one. Every paired phone used to hold the
   same key, so a lost or sold phone (or a copy of its app data) kept access until every phone was unpaired, and the
   agent took the phone's id from what the request said. Pairing over USB or with the QR code now hands out a random

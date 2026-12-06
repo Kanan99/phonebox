@@ -782,6 +782,28 @@ body.solo #general > h2, body.solo #general > .lead { display: none; }
         <div class="row"><button class="btn sm" id="mqttTest" data-i18n="s.test">Test</button><span class="hint" id="mqttState" role="status"></span></div>
       </div>
 
+      <div class="card" data-status="sentry.enabled" data-area="connections" id="sentryCard">
+        <h3>Sentry</h3>
+        <div class="row" style="margin-bottom:8px"><label class="switch"><input type="checkbox" data-bind="sentry.enabled" aria-labelledby="sentryEnabledLabel"><span></span></label> <span id="sentryEnabledLabel" data-i18n="s.sentry.enable">Use paired phones as motion cameras</span></div>
+        <p class="hint" style="margin:0 0 12px" data-i18n="s.sentry.hint">Arm a phone from its Sentry widget: it takes a photo when it sees motion and warns when it is moved, while this computer runs. Events and photos stay in the sentry folder next to the settings, readable only by you; only MQTT, if turned on below, sends them elsewhere. Guide: docs/SENTRY.md.</p>
+        <div class="grid2">
+          <div class="field"><label data-i18n="s.sentry.sensitivity">Motion sensitivity (1-100)</label><input type="number" min="1" max="100" data-bind="sentry.sensitivity" data-type="int"></div>
+          <div class="field"><label data-i18n="s.sentry.cooldown">Seconds between two alerts</label><input type="number" min="5" max="3600" data-bind="sentry.cooldownSec" data-type="int"></div>
+          <div class="field"><label data-i18n="s.sentry.keepEvents">Events kept per phone</label><input type="number" min="10" max="1000" data-bind="sentry.keepEvents" data-type="int"></div>
+          <div class="field"><label data-i18n="s.sentry.keepSnapshots">Photos kept per phone</label><input type="number" min="1" max="100" data-bind="sentry.keepSnapshots" data-type="int"></div>
+          <div class="field"><label data-i18n="s.sentry.camera">Camera</label><select data-bind="sentry.camera"><option value="front" data-i18n="s.sentry.front">Front (the screen's side)</option><option value="back" data-i18n="s.sentry.back">Back</option></select></div>
+        </div>
+        <div class="row" style="margin:12px 0 4px"><label class="switch"><input type="checkbox" data-bind="sentry.snapshotOnMotion" aria-labelledby="sentryShotLabel"><span></span></label> <span id="sentryShotLabel" data-i18n="s.sentry.snapshotOnMotion">Take a photo on motion</span></div>
+        <div class="row" style="margin:12px 0 4px"><label class="switch"><input type="checkbox" data-bind="sentry.tamperAlert" aria-labelledby="sentryTamperLabel"><span></span></label> <span id="sentryTamperLabel" data-i18n="s.sentry.tamper">Warn when an armed phone is moved</span></div>
+        <div class="row" style="margin:12px 0 4px"><label class="switch"><input type="checkbox" data-bind="sentry.notifyPhone" aria-labelledby="sentryNotifyLabel"><span></span></label> <span id="sentryNotifyLabel" data-i18n="s.sentry.notify">Show a notification on the panels</span></div>
+        <div class="row" style="margin:12px 0 4px"><label class="switch"><input type="checkbox" data-bind="sentry.mqtt.publish" aria-labelledby="sentryPubLabel"><span></span></label> <span id="sentryPubLabel" data-i18n="s.sentry.mqttPublish">Publish state, events and photos to the MQTT broker</span></div>
+        <div class="row" style="margin:12px 0 4px"><label class="switch"><input type="checkbox" data-bind="sentry.mqtt.retainSnapshot" aria-labelledby="sentryRetainLabel"><span></span></label> <span id="sentryRetainLabel" data-i18n="s.sentry.retainSnapshot">Retain the latest photo on the broker</span></div>
+        <div class="row" style="margin:12px 0 4px"><label class="switch"><input type="checkbox" data-bind="sentry.mqtt.commands" aria-labelledby="sentryCmdLabel"><span></span></label> <span id="sentryCmdLabel" data-i18n="s.sentry.mqttCommands">Take arm, disarm and photo commands from MQTT</span></div>
+        <div class="field" style="max-width:420px"><label data-i18n="s.sentry.prefix">Topic prefix</label><input type="text" data-bind="sentry.mqtt.topicPrefix" placeholder="phonebox/sentry" autocomplete="off" spellcheck="false"></div>
+        <p class="hint" style="margin:0 0 12px" data-i18n="s.sentry.mqttHint">Uses the broker above. When commands are on, whoever can publish to the broker can arm and disarm your phones; when publishing is on, whoever can subscribe sees the photos. Use a broker with TLS and a login.</p>
+        <div id="sentryPhones"></div>
+      </div>
+
       <div class="card" data-status="discord.enabled" data-area="connections">
         <h3 data-i18n="s.discord.title">Discord</h3>
         <div class="row" style="margin-bottom:8px"><label class="switch"><input type="checkbox" data-bind="discord.enabled"><span></span></label> <span data-i18n="s.discord.enable">Connect to the Discord app on this PC (for the Discord widget)</span></div>
@@ -3754,6 +3776,8 @@ const TRIGGERS = {
   'battery-low': { label: 'a device battery is below', value: '%', def: 20, match: 'any device (or: mouse|headset)' },
   'ping-high': { label: 'the network is slow', value: 'ms (or unreachable)', def: 150 },
   always: { label: 'always (use the days and hours below)' },
+  'sentry-motion': { label: 'Sentry sees motion', match: 'any phone (or: its name)' },
+  'sentry-tamper': { label: 'a Sentry phone is moved', match: 'any phone (or: its name)' },
 };
 const ACTIONS = { goto: 'show the page', notify: 'show a notification', push: 'push a value', shortcut: 'run a shortcut', night: 'show the night screen' };
 const DAYS = [['mon', 'Mo'], ['tue', 'Tu'], ['wed', 'We'], ['thu', 'Th'], ['fri', 'Fr'], ['sat', 'Sa'], ['sun', 'Su']];
@@ -5036,6 +5060,22 @@ async function loadLanPhones() {
     }) : [h('p', { class: 'hint', style: { margin: '4px 0 0' } }, tc('None yet: a phone gets its own key when it pairs, or when an updated app next connects.'))]));
 }
 
+// Sentry's phones, each with Forget (its log and photos are deleted from this computer)
+async function loadSentryPhones() {
+  let list;
+  try { list = await (await fetch('/api/sentry/status')).json(); } catch (_) { return; }
+  if (!Array.isArray(list)) return;
+  const forget = async (p) => {
+    if (!confirm(tcv('Delete the Sentry events and photos of {phone}?', { phone: p.name }))) return;
+    const res = await fetch('/api/sentry/forget?device=' + encodeURIComponent(p.device), { method: 'POST' }).catch(() => null);
+    if (!res?.ok) toast(tc('Could not delete them'), true);
+    loadSentryPhones();
+  };
+  $('sentryPhones').replaceChildren(...list.map((p) => h('div', { class: 'row', style: { marginTop: '6px' } },
+    h('span', {}, p.name), h('code', {}, p.device), h('span', { class: 'hint' }, (p.armed ? tc('armed') : tc('disarmed')) + ' · ' + tcv('{n} photos', { n: p.snapshotCount })),
+    h('button', { class: 'btn sm danger', onclick: () => forget(p) }, tc('Forget')))));
+}
+
 async function loadInfo() {
   try {
     const i = await (await fetch('/api/info')).json();
@@ -5095,6 +5135,7 @@ async function loadInfo() {
     lanInfo = lan;
     renderLanStatus();
     loadLanPhones();
+    loadSentryPhones();
     $('restartBtn').hidden = !lan.restartNeeded;
     renderUpdate(await (await fetch('/api/update')).json());
     renderWebhooks(lan);

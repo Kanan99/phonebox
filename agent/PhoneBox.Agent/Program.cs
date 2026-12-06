@@ -179,7 +179,10 @@ AddMonitor<ObsMonitor>(builder.Services);
 AddMonitor<DiscordMonitor>(builder.Services);
 AddMonitor<SteamMonitor>(builder.Services);
 AddMonitor<SlackMonitor>(builder.Services);
+// Sentry: the phones' armed state, events and photos (an owner-only folder next to the config), and its MQTT topics
+builder.Services.AddSingleton<SentryService>();
 AddMonitor<MqttConnection>(builder.Services);
+AddMonitor<SentryMqtt>(builder.Services);
 builder.Services.AddSingleton<SteamLibrary>();
 // covers from the Steam store for the games found outside Steam: asked only while a widget's option is on (checked per request)
 builder.Services.AddSingleton(sp => new GameCovers(sp.GetRequiredService<ILogger<GameCovers>>(),
@@ -1001,6 +1004,8 @@ app.MapPost("/api/rules/test", (RuleConfig rule, RuleEngine rules) =>
 // are reachable only through the USB tunnel or the Wi-Fi port with the phone's key (RequestGate refuses them on the
 // local port); /api/bridge/notification/test is local only (Settings page). 403 while the switch is off, 501 off macOS.
 BridgeApi.Map(app, gate);
+// Sentry: the phone's state, events and photos, arm/disarm/photo commands and the read API (see SentryEndpoints)
+app.MapSentry(gate);
 
 // The phone reports its battery (charge guard); the settings show the guard's state and can switch the power to test it.
 app.MapPost("/api/phone/battery", (HttpRequest request, int level, bool plugged, double? temp, string? source, string? usb, int? viewWidth, int? viewHeight) =>

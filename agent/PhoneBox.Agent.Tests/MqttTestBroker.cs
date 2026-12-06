@@ -20,6 +20,8 @@ internal sealed class MqttTestBroker : IDisposable
     public volatile bool DenySubscriptions;
     /// <summary>What clients published (not what the test itself injects), as the broker received it.</summary>
     public List<(string ClientId, string Topic, string Payload, bool Retain, int Qos)> Published { get; } = [];
+    /// <summary>The same messages with their bytes as sent (a photo is not text).</summary>
+    public List<(string Topic, byte[] Payload)> PublishedBytes { get; } = [];
 
     private MqttTestBroker(MqttServer server, int port) { _server = server; Port = port; }
 
@@ -61,7 +63,11 @@ internal sealed class MqttTestBroker : IDisposable
             {
                 var m = e.ApplicationMessage;
                 if (!string.IsNullOrEmpty(e.ClientId))
-                    lock (broker.Published) broker.Published.Add((e.ClientId, m.Topic, System.Text.EncodingExtensions.GetString(System.Text.Encoding.UTF8, m.Payload), m.Retain, (int)m.QualityOfServiceLevel));
+                    lock (broker.Published)
+                    {
+                        broker.Published.Add((e.ClientId, m.Topic, System.Text.EncodingExtensions.GetString(System.Text.Encoding.UTF8, m.Payload), m.Retain, (int)m.QualityOfServiceLevel));
+                        broker.PublishedBytes.Add((m.Topic, System.Buffers.BuffersExtensions.ToArray(m.Payload)));
+                    }
                 return Task.CompletedTask;
             };
             server.ClientConnectedAsync += async e =>

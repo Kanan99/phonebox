@@ -15,7 +15,7 @@ namespace PhoneBox.Agent;
 /// </summary>
 public sealed class RuleEngine(ConfigStore config, PushStore push, SessionMonitor sessions, MediaMonitor media, SystemMonitor system,
     PrivacyMonitor privacy, CalendarMonitor calendar, ObsMonitor obs, QuotaMonitor quotas, GitHubMonitor github, BatteryMonitor batteries,
-    PingMonitor ping, AudioControl audio, ILogger<RuleEngine> log) : BackgroundService
+    PingMonitor ping, AudioControl audio, ILogger<RuleEngine> log, SentryService? sentry = null) : BackgroundService
 {
     /// <summary>CPU spikes are normal; the CPU rule waits this long unless the rule sets its own "for" time.</summary>
     private const int CpuSustainSec = 15;
@@ -323,6 +323,11 @@ public sealed class RuleEngine(ConfigStore config, PushStore push, SessionMonito
                 if (p.Ms is null || p.LossPct >= 50) return (true, $"{p.Host} unreachable");
                 return p.Ms >= limit ? (true, $"{p.Host} {p.Ms:0} ms") : (false, "");
             }
+            case "sentry-motion":
+            case "sentry-tamper":
+                // an alert of a phone (by id or name, any with no Match) in the last few seconds: the rule fires once per
+                // alert, and the agent's own cooldown already spaces the alerts of a phone
+                return sentry?.RecentAlert(r.When == "sentry-motion" ? "motion" : "tamper", names) ?? (false, "");
             case "always":
                 return (true, "");
             case "push":

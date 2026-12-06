@@ -65,6 +65,9 @@ internal sealed class RequestGate(int localPort, string[] sameOrigins, UsbLink u
         return false;
     }
 
+    /// <summary>The local port (127.0.0.1, the local key or a browser session): endpoints that serve it and the phones tell them apart by it.</summary>
+    internal int LocalPort => localPort;
+
     /// <summary>The phones' own Wi-Fi keys (see <see cref="PhoneKeys"/>); in memory only unless Program.cs hands over the agent's.</summary>
     internal PhoneKeys Phones { get; init; } = new();
 

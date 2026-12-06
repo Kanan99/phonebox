@@ -101,10 +101,12 @@ internal sealed class MqttTrust
 /// The connection to the MQTT broker (Settings › General › MQTT). The agent holds it while it is enabled and keeps
 /// trying again, with a longer wait after each failure. It subscribes to the topics in the settings and turns their messages
 /// into pushed values (<see cref="MqttFeed"/>), and it publishes only the actions defined in the settings, when an MQTT
-/// widget allowed to control them asks (<see cref="MqttActions"/>).
+/// widget allowed to control them asks (<see cref="MqttActions"/>), and, when Sentry's MQTT switches are on, Sentry's
+/// topics (<see cref="SentryMqtt"/>, which also takes its commands from here).
 /// </summary>
 /// <param name="push">Where the messages of the subscriptions go. Null (only in tests without subscriptions): none is subscribed.</param>
-public sealed class MqttConnection(ConfigStore config, ILogger<MqttConnection> log, PushStore? push = null) : BackgroundService
+/// <param name="sentry">Where Sentry's commands go. Null: its command topic's messages are ignored.</param>
+public sealed class MqttConnection(ConfigStore config, ILogger<MqttConnection> log, PushStore? push = null, SentryService? sentry = null) : BackgroundService
 {
     public const string Off = "off", Connecting = "connecting", Connected = "connected", Error = "error";
     /// <summary>The error kind for a login that would cross the internet in clear text (see <see cref="RequirePrivateNetworkAsync"/>).</summary>
@@ -127,11 +129,19 @@ public sealed class MqttConnection(ConfigStore config, ILogger<MqttConnection> l
     private readonly TimeSpan _stableAfter = TimeSpan.FromSeconds(60);
 
     /// <summary>For tests: shorter waits (internal, so the container does not pick it).</summary>
-    internal MqttConnection(ConfigStore config, ILogger<MqttConnection> log, TimeSpan firstWait, TimeSpan stableAfter, PushStore? push = null) : this(config, log, push)
+    internal MqttConnection(ConfigStore config, ILogger<MqttConnection> log, TimeSpan firstWait, TimeSpan stableAfter, PushStore? push = null,
+        SentryService? sentry = null) : this(config, log, push, sentry)
     {
         _firstWait = firstWait;
         _stableAfter = stableAfter;
     }
+
+    /// <summary>Counts the connections made, so a publisher notices a new one (and sends its retained messages again).</summary>
+    internal long Generation => Interlocked.Read(ref _generation);
+    private long _generation;
+
+    /// <summary>True while a connection made with the settings saved now is up.</summary>
+    internal bool IsLive => _live is { } live && live.Client.IsConnected && live.Signature == Signature(config.Get());
 
     public MqttStatus Status
     {
@@ -150,9 +160,10 @@ public sealed class MqttConnection(ConfigStore config, ILogger<MqttConnection> l
         string? previous = null; // the settings of the previous attempt
         while (!ct.IsCancellationRequested)
         {
-            var cfg = config.Get().Mqtt;
+            var all = config.Get();
+            var cfg = all.Mqtt;
             if (!cfg.Configured) { _status = new(Off, null, null); wait = first; lastKind = null; previous = null; await Pause(TimeSpan.FromSeconds(2), null, ct); continue; }
-            var signature = Signature(cfg);
+            var signature = Signature(all);
             // new settings start over, however they were noticed (a change in the last half second of a pause is not): the
             // wait is the short one again and their first failure is logged even if the old settings failed the same way
             if (signature != previous) { wait = first; lastKind = null; previous = signature; }
@@ -162,7 +173,7 @@ public sealed class MqttConnection(ConfigStore config, ILogger<MqttConnection> l
                 // The wait and the last error kind reset only once a connection has held for a while: a broker that accepts
                 // the login and then drops it (a duplicate client id, an access list) must keep backing off, and must not
                 // fill the log with a "connected" and a "failed" line every few seconds.
-                await RunAsync(cfg, signature, ct,
+                await RunAsync(cfg, SentryMqtt.CommandFilter(all), signature, ct,
                     () => { if (lastKind is null) log.LogInformation("mqtt: connected"); },
                     () => { if (lastKind is not null) log.LogInformation("mqtt: connected"); wait = first; lastKind = null; });
             }
@@ -188,7 +199,7 @@ public sealed class MqttConnection(ConfigStore config, ILogger<MqttConnection> l
         {
             for (var left = time; left > TimeSpan.Zero; left -= TimeSpan.FromMilliseconds(500))
             {
-                if (signature is not null && Signature(config.Get().Mqtt) != signature) return true;
+                if (signature is not null && Signature(config.Get()) != signature) return true;
                 await Task.Delay(TimeSpan.FromMilliseconds(500), ct);
             }
         }
@@ -197,7 +208,8 @@ public sealed class MqttConnection(ConfigStore config, ILogger<MqttConnection> l
     }
 
     /// <summary>Connects and stays connected until the connection drops (an exception) or the settings change (a return).</summary>
-    private async Task RunAsync(MqttConfig cfg, string signature, CancellationToken ct, Action connected, Action held)
+    /// <param name="commandFilter">Sentry's command topic (<see cref="SentryMqtt.CommandFilter"/>), or null when it is off.</param>
+    private async Task RunAsync(MqttConfig cfg, string? commandFilter, string signature, CancellationToken ct, Action connected, Action held)
     {
         Interlocked.Exchange(ref _lastMessage, 0);
         _status = new(Connecting, null, null);
@@ -212,6 +224,11 @@ public sealed class MqttConnection(ConfigStore config, ILogger<MqttConnection> l
             {
                 Interlocked.Exchange(ref _lastMessage, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
                 feed?.Receive(e.ApplicationMessage.Topic, e.ApplicationMessage.Payload);
+                // a Sentry command: a retained one is ignored, so a stale "disarm" left on the broker does not act again on
+                // every reconnect; only a message published while the agent listens counts
+                if (commandFilter is not null && sentry is not null && !e.ApplicationMessage.Retain
+                    && SentryMqtt.CommandDevice(config.Get().Sentry.Mqtt.TopicPrefix, e.ApplicationMessage.Topic) is { } device)
+                    sentry.MqttCommand(device, e.ApplicationMessage.Payload);
                 return Task.CompletedTask;
             };
         });
@@ -222,7 +239,7 @@ public sealed class MqttConnection(ConfigStore config, ILogger<MqttConnection> l
         {
             // inside the try: a subscription that fails still ends with the goodbye below, so the broker does not take the
             // connection for a lost one and publish the last will
-            var wanted = subscriptions.Select(s => s.Topic!).Distinct(StringComparer.Ordinal).ToList();
+            var wanted = subscriptions.Select(s => s.Topic!).Append(commandFilter).OfType<string>().Distinct(StringComparer.Ordinal).ToList();
             var session = SessionOf(cfg);
             _filters = _filtersBySession.GetValueOrDefault(session) ?? []; // only this session's own topics
             var leftover = cfg.CleanSession ? [] : await UnsubscribeAsync(client, wanted, ct);
@@ -230,24 +247,25 @@ public sealed class MqttConnection(ConfigStore config, ILogger<MqttConnection> l
             // later if the setting goes away
             _filters = [.. wanted, .. leftover];
             _filtersBySession[session] = _filters;
-            if (wanted.Count > 0) await SubscribeAsync(client, wanted, ct);
+            if (wanted.Count > 0) await SubscribeAsync(client, wanted, commandFilter, ct);
             // live before the state says connected: an action sent the moment it does finds the client
             _live = new(client, signature);
+            Interlocked.Increment(ref _generation);
             _status = new(Connected, null, null);
             connected();
-            while (!ct.IsCancellationRequested && !lost.Task.IsCompleted && Signature(config.Get().Mqtt) == signature)
+            while (!ct.IsCancellationRequested && !lost.Task.IsCompleted && Signature(config.Get()) == signature)
             {
                 // held for a while: the next drop, after days, is retried in seconds
                 if (!holding && since.Elapsed >= _stableAfter) { holding = true; held(); }
                 await Task.WhenAny(lost.Task, Task.Delay(1000, ct));
                 // settings changed during the wait: a row may be gone, so its waiting value is not written
-                if (ct.IsCancellationRequested || Signature(config.Get().Mqtt) != signature) break;
+                if (ct.IsCancellationRequested || Signature(config.Get()) != signature) break;
                 feed?.Flush(); // the newest value of a key that had to wait for its second
             }
             // read before our own goodbye below: MQTTnet reports that one as a disconnect too
             // a drop that coincides with a settings change or the agent stopping is not one: the old rows' waiting values
             // are not written then
-            dropped = lost.Task.IsCompleted && !ct.IsCancellationRequested && Signature(config.Get().Mqtt) == signature;
+            dropped = lost.Task.IsCompleted && !ct.IsCancellationRequested && Signature(config.Get()) == signature;
         }
         catch (OperationCanceledException) { }
         finally
@@ -284,12 +302,16 @@ public sealed class MqttConnection(ConfigStore config, ILogger<MqttConnection> l
         catch (Exception) when (!ct.IsCancellationRequested) { return stale; } // the ones left over are tried again next time
     }
 
-    /// <summary>Subscribes to the topics at once (QoS 0: a value, not a command). A refusal is logged without the topic.</summary>
-    private async Task SubscribeAsync(IMqttClient client, List<string> topics, CancellationToken ct)
+    /// <summary>
+    /// Subscribes to the topics at once: QoS 0 for values, QoS 1 for Sentry's command topic (a command should arrive,
+    /// a value is replaced by the next one anyway). A refusal is logged without the topic.
+    /// </summary>
+    private async Task SubscribeAsync(IMqttClient client, List<string> topics, string? commandFilter, CancellationToken ct)
     {
         var options = new MqttClientSubscribeOptionsBuilder();
         foreach (var topic in topics)
-            options.WithTopicFilter(f => f.WithTopic(topic).WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtMostOnce));
+            options.WithTopicFilter(f => f.WithTopic(topic).WithQualityOfServiceLevel(topic == commandFilter
+                ? MqttQualityOfServiceLevel.AtLeastOnce : MqttQualityOfServiceLevel.AtMostOnce));
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(ConnectTimeout);
         MqttClientSubscribeResult result;
@@ -301,11 +323,13 @@ public sealed class MqttConnection(ConfigStore config, ILogger<MqttConnection> l
     }
 
     // the settings the connection was made with, to notice a change; compared in memory and never logged
-    // (the actions are left out: a changed button needs no new connection, and the subscriptions stay as they are)
-    private static string Signature(MqttConfig c)
+    // (the actions are left out: a changed button needs no new connection, and the subscriptions stay as they are).
+    // Sentry's command topic is part of it: turning the commands on or off, or a new prefix, subscribes again.
+    private static string Signature(AgentConfig all)
     {
-        var node = System.Text.Json.JsonSerializer.SerializeToNode(c)!.AsObject();
+        var node = System.Text.Json.JsonSerializer.SerializeToNode(all.Mqtt)!.AsObject();
         node.Remove(nameof(MqttConfig.Actions));
+        node["SentryCommands"] = SentryMqtt.CommandFilter(all);
         return node.ToJsonString();
     }
 
@@ -313,12 +337,19 @@ public sealed class MqttConnection(ConfigStore config, ILogger<MqttConnection> l
     /// Publishes an action's message on the live connection (<see cref="MqttActions.RunAsync"/> decides whether it may).
     /// The topic and the payload are never logged; the result says only whether the broker took it.
     /// </summary>
-    public async Task<MqttPublishResult> PublishAsync(MqttAction action, string payload, CancellationToken ct)
+    public Task<MqttPublishResult> PublishAsync(MqttAction action, string payload, CancellationToken ct) =>
+        PublishAsync(action.Topic!, Encoding.UTF8.GetBytes(payload), action.Qos, action.Retain, ct);
+
+    /// <summary>
+    /// Publishes a message on the live connection: an action's (above) or Sentry's (<see cref="SentryMqtt"/>, which
+    /// checks its topics). Nothing is sent on a connection made with other settings than the saved ones.
+    /// </summary>
+    internal async Task<MqttPublishResult> PublishAsync(string topic, byte[] payload, int qos, bool retain, CancellationToken ct)
     {
         var live = _live;
-        if (live is null || !live.Client.IsConnected || live.Signature != Signature(config.Get().Mqtt)) return MqttPublishResult.NotConnected;
-        var message = new MqttApplicationMessageBuilder().WithTopic(action.Topic).WithPayload(payload)
-            .WithQualityOfServiceLevel((MqttQualityOfServiceLevel)action.Qos).WithRetainFlag(action.Retain).Build();
+        if (live is null || !live.Client.IsConnected || live.Signature != Signature(config.Get())) return MqttPublishResult.NotConnected;
+        var message = new MqttApplicationMessageBuilder().WithTopic(topic).WithPayload(payload)
+            .WithQualityOfServiceLevel((MqttQualityOfServiceLevel)Math.Clamp(qos, 0, 2)).WithRetainFlag(retain).Build();
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(ConnectTimeout);
         try
