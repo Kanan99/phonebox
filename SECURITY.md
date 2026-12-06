@@ -67,6 +67,29 @@ pages away, too: a rewritten `Host` lets DNS rebinding through, and the `Sec-Fet
 browsers that do not send it or for a proxy that drops it, as a hand-written WebSocket relay often does. To use
 PhoneBox from another device, pair it over Wi-Fi or Tailscale instead.
 
+## Phone keys
+
+Over Wi-Fi each Android phone has a key of its own: 32 random bytes handed over once, over the USB tunnel or in answer
+to a one-time pairing code, over TLS pinned to the agent's certificate. The agent keeps only each key's SHA-256, in the
+owner-only `phones.json` next to `config.json`, and finds a request's phone by the hash of its key (compared in fixed
+time). The device id that phone's pages, widget permissions and the phone list go by comes from that record; what the
+request names in `X-PhoneBox-Device` is replaced. **Revoke** (Settings › General › Wi-Fi & Tailscale, local port
+only) refuses the key at once and ends that phone's open streams and WebSockets. A phone over USB is still known by the
+id it sends: it holds the USB key, which proves the app on the phone plugged into this computer.
+
+Phones paired before keys were per phone hold one shared key (`lan.token`). It keeps working while **Accept the old
+shared key** is on (the default for now, since the agent cannot know which phones still hold it), and a phone using it
+can trade it once for a key of its own (`POST /api/pair/upgrade`) without pairing again; the updated app does this on
+its own. While the shared key is accepted, whoever holds a copy of it can do the same under any device id, so a trade
+needs a device id, is refused for a device that already uses a key of its own, gives one key per device, and traded keys
+have a limit of their own (16 of the 64). Turn the shared key off once Settings shows it unused: that ends what is
+still open with it and revokes traded keys never used, but not traded keys in use (Settings shows how each key was
+made, to revoke any you do not know); **New key (unpair phones)** replaces it and revokes every phone's key. A pairing
+by QR code or over USB gets a key of its own only from an app that says it keeps one and names its device; an older app
+gets the shared key while it is accepted, and is asked to update otherwise. A revoke that could not be written to
+`phones.json` holds until a restart; Settings says so and the agent keeps trying to write it. The iOS app still receives the shared key while it is accepted: its USB cable link proves the computer
+with an HMAC over the key the iPhone holds, which a hash cannot produce.
+
 ## How updates are checked
 
 The agent updates itself and the phone app from the GitHub release named in Settings › General › Updates. Every file it

@@ -855,7 +855,10 @@ disconnected and come back, or the receiver has been plugged in again.
   Unix socket on Linux and macOS, over HTTPS with the agent's key pinned (port 8767) on Windows and from WSL. Webhooks
   take the webhook key.
 - The optional Wi-Fi port (8766) only serves the panel API, only over TLS pinned to the paired certificate, and only
-  with the paired key. Settings, shortcut tests and pairing stay local. **New key** in the settings unpairs all phones.
+  with a phone's own key (or the old shared key while **Accept the old shared key** is on). Each phone can be revoked
+  on its own under **Wi-Fi & Tailscale**; the agent keeps only hashes of the keys (`phones.json`) and takes the device
+  id from the key, not from what the request says. Settings, shortcut tests and pairing stay local. **New key** in
+  the settings unpairs all phones.
 - The phone only ever sends a shortcut **id** (and, for a key that takes one, a number the agent checks and writes
   out itself); commands are defined on the PC. Command widgets work the same way:
   the phone asks for a widget's output and never sees the command.

@@ -27,9 +27,10 @@ import javax.net.ssl.X509TrustManager
  * 1. USB: https://127.0.0.1:8765, tunnelled by "adb reverse" while the cable is plugged in. Every app on the phone can
  *    reach that address, so the TLS certificate is pinned (the agent writes the pin over adb) and each request carries
  *    this app's own key ([UsbKey]), which the agent reads over adb.
- * 2. Wi-Fi / Tailscale: https://<pc-address>:<port>. The address list, a token and the SHA-256 fingerprint of the
- *    agent's self-signed certificate are fetched over USB ("pairing") and stored. Only that exact certificate is
- *    trusted (pinning), and every request carries the token.
+ * 2. Wi-Fi / Tailscale: https://<pc-address>:<port>. The address list, a key of this phone's own and the SHA-256
+ *    fingerprint of the agent's self-signed certificate are fetched over USB ("pairing") or with a QR code and stored.
+ *    Only that exact certificate is trusted (pinning), and every request carries the key. A pairing from before
+ *    per-phone keys holds the key all phones shared; it is traded for one of this phone's own ([KeyUpgrade]).
  *
  * The phone remembers every computer it was paired with; one is active over Wi-Fi (the one last plugged in, or the one
  * picked in the panel's page overview). A USB cable always wins: the plugged-in computer is used and becomes active.
@@ -52,17 +53,33 @@ class AgentLink(private val context: Context) {
      * LAN adapters ("AA:BB:CC:DD:EE:FF"), kept so the phone can wake it while its agent is not running; a computer
      * stored by an older version has none.
      */
-    internal class Pc(val id: String, val name: String, val hosts: List<String>, val port: Int, val token: String, val macs: List<String> = emptyList()) {
+    /**
+     * [perPhone]: [token] is this phone's own key for that computer, not the key every phone of it shared before (a pairing
+     * stored by an older version, or made with an older agent, has none and is moved over by [KeyUpgrade]).
+     */
+    internal class Pc(val id: String, val name: String, val hosts: List<String>, val port: Int, val token: String, val macs: List<String> = emptyList(),
+                      val perPhone: Boolean = false) {
         fun json(): JSONObject = JSONObject().put("id", id).put("name", name).put("hosts", JSONArray(hosts)).put("port", port).put("token", token)
-            .put("macs", JSONArray(macs))
+            .put("macs", JSONArray(macs)).put("perPhone", perPhone)
+        fun withMacs(list: List<String>) = Pc(id, name, hosts, port, token, list, perPhone)
+        fun withKey(key: String, own: Boolean) = Pc(id, name, hosts, port, key, macs, own)
         companion object {
             fun from(j: JSONObject) = Pc(j.getString("id"), j.optString("name"),
                 j.getJSONArray("hosts").let { a -> (0 until a.length()).map { a.getString(it) } }, j.getInt("port"), j.getString("token"),
-                j.optJSONArray("macs")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList())
+                j.optJSONArray("macs")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList(),
+                j.optBoolean("perPhone", false))
         }
     }
 
-    @Volatile private var pcs: List<Pc> = loadPcs()
+    @Volatile private var loadedPcs: List<Pc> = loadPcs()
+    /**
+     * This link's list of computers, each with the key saved last by any AgentLink of this process ([LATEST]): a link made
+     * before another one traded the shared key for this phone's own must neither send the old key nor save it back over
+     * the new one when it saves the list for another reason (new MACs, a found address).
+     */
+    private var pcs: List<Pc>
+        get() = loadedPcs.map { p -> LATEST[p.id]?.takeIf { it.token != p.token || it.perPhone != p.perPhone }?.let { p.withKey(it.token, it.perPhone) } ?: p }
+        set(value) { loadedPcs = value }
     @Volatile private var activeId: String? = prefs.getString("active", null)
 
     private fun loadPcs(): List<Pc> {
@@ -78,8 +95,18 @@ class AgentLink(private val context: Context) {
         return try {
             val a = JSONArray(prefs.getString("pcs", "[]"))
             (0 until a.length()).mapNotNull { runCatching { Pc.from(a.getJSONObject(it)) }.getOrNull() }
+                .onEach { LATEST[it.id] = it } // the preferences are the newest there is in this process
         } catch (_: Exception) { emptyList() }
     }
+
+    /**
+     * The key to send to [pc]'s computer: the one saved last by any AgentLink of this process. The panel, the clipboard
+     * service and the notification listener each keep their own copy of the list, so a key one of them got by
+     * [KeyUpgrade] would otherwise not reach the others until they were made again.
+     */
+    internal fun currentKey(pc: Pc): String = LATEST[pc.id]?.token ?: pc.token
+
+    private fun hasOwnKey(pc: Pc): Boolean = (LATEST[pc.id] ?: pc).perPhone
 
     /**
      * Guards every read-modify-save of the computer list (USB re-pairing, a QR pairing, select, forget): each one
@@ -95,8 +122,11 @@ class AgentLink(private val context: Context) {
         val gone = pcs.map { it.id }.toSet() - list.map { it.id }.toSet()
         pcs = list
         activeId = active
+        // every AgentLink of this process uses the key saved last (see [currentKey])
+        list.forEach { LATEST[it.id] = it }
+        gone.forEach { LATEST.remove(it) }
         val edit = prefs.edit().putString("pcs", JSONArray().apply { list.forEach { put(it.json()) } }.toString()).putString("active", active)
-        gone.forEach { edit.remove(manualKey(it)).remove(foundKey(it)) }
+        gone.forEach { edit.remove(manualKey(it)).remove(foundKey(it)).remove(upgradeTryKey(it)) }
         edit.apply()
     }
 
@@ -123,7 +153,7 @@ class AgentLink(private val context: Context) {
         val rest = pcs.filter { it.id != id }
         savePcs(rest, if (activeId == id) rest.firstOrNull()?.id else activeId)
         // also when this instance's list no longer had it (another instance forgot it first)
-        prefs.edit().remove(manualKey(id)).remove(foundKey(id)).apply()
+        prefs.edit().remove(manualKey(id)).remove(foundKey(id)).remove(upgradeTryKey(id)).apply()
         trackpadSocket.close()
     }
 
@@ -134,6 +164,8 @@ class AgentLink(private val context: Context) {
     // preferences on every use, so every AgentLink instance (panel, clipboard service, notifications) sees a change.
 
     private fun manualKey(id: String) = "manual_hosts_$id"
+    /** The last [KeyUpgrade] try for that computer ([KeyUpgrade.Attempt.encode]). */
+    private fun upgradeTryKey(id: String) = "key_upgrade_$id"
     private fun foundKey(id: String) = "found_host_$id"
 
     private fun manualHosts(id: String): List<String> =
@@ -405,6 +437,7 @@ class AgentLink(private val context: Context) {
         wifi(method, pathAndQuery, readTimeoutMs, body, contentType)?.let {
             route = Route.WIFI
             maybeRefreshMacs()
+            maybeUpgradeKey()
             return it
         }
         route = Route.NONE
@@ -556,7 +589,7 @@ class AgentLink(private val context: Context) {
                      headers: Map<String, String> = emptyMap()): Reply? {
         val pc = target ?: activePc() ?: return null
         val hosts = addresses(pc)
-        val token = pc.token
+        val token = currentKey(pc)
         val pin = pc.id
         val port = pc.port
         val isActive = target == null || target.id == activePc()?.id
@@ -673,8 +706,54 @@ class AgentLink(private val context: Context) {
         synchronized(pcsLock) {
             val current = pcs.firstOrNull { it.id == pc.id }
             if (!closed && current != null && current.macs != macs)
-                savePcs(pcs.map { if (it.id == pc.id) Pc(it.id, it.name, it.hosts, it.port, it.token, macs) else it }, activeId)
+                savePcs(pcs.map { if (it.id == pc.id) it.withMacs(macs) else it }, activeId)
         }
+    }
+
+    /**
+     * Over Wi-Fi, a computer this phone still reaches with the old shared key is asked, once, for a key of this phone's
+     * own (see [KeyUpgrade]). The try is marked process-wide before it starts, so the panel, the clipboard service and the
+     * notification listener do not all ask at once.
+     */
+    private fun maybeUpgradeKey() {
+        val pc = activePc() ?: return
+        val now = System.currentTimeMillis()
+        synchronized(UPGRADE_TRIES) {
+            val last = UPGRADE_TRIES[pc.id] ?: KeyUpgrade.Attempt.parse(prefs.getString(upgradeTryKey(pc.id), null))
+            if (!KeyUpgrade.due(hasOwnKey(pc), last, now)) return
+            UPGRADE_TRIES[pc.id] = KeyUpgrade.Attempt(now, answered = false)
+        }
+        try {
+            background.execute {
+                try { upgradeKey(pc) } catch (_: Exception) {}
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+        }
+    }
+
+    /** Trades the shared key [pc] holds for a key of its own and stores it; any other answer keeps the shared key. */
+    private fun upgradeKey(pc: Pc) {
+        val sent = currentKey(pc)
+        val reply = wifi("POST", KeyUpgrade.PATH, 8000, null, null, pc)
+        val outcome = if (reply == null) KeyUpgrade.Outcome.TryLater else {
+            val text = try { reply.body.use { it.bufferedReader().readText() } } catch (_: Exception) { null }
+            KeyUpgrade.outcome(reply.code, text, reply.transportUnknown)
+        }
+        val attempt = KeyUpgrade.Attempt(System.currentTimeMillis(), answered = outcome !is KeyUpgrade.Outcome.TryLater)
+        synchronized(UPGRADE_TRIES) { UPGRADE_TRIES[pc.id] = attempt }
+        prefs.edit().putString(upgradeTryKey(pc.id), attempt.encode()).apply()
+        val ownKey = when (outcome) {
+            is KeyUpgrade.Outcome.Upgraded -> outcome.token
+            KeyUpgrade.Outcome.AlreadyOwn -> sent
+            else -> return // an older agent, or no answer: the shared key keeps working
+        }
+        synchronized(pcsLock) {
+            val current = pcs.firstOrNull { it.id == pc.id } ?: return
+            // paired again or forgotten in the meantime: that newer pairing stands
+            if (closed || currentKey(current) != sent) return
+            savePcs(pcs.map { if (it.id == pc.id) it.withKey(ownKey, own = true) else it }, activeId)
+        }
+        trackpadSocket.close() // its next connection carries the new key
     }
 
     /**
@@ -755,11 +834,27 @@ class AgentLink(private val context: Context) {
         try {
             background.execute {
                 try {
-                    refreshPairing(usbConnection("/api/pair"))
+                    refreshPairing(pairingConnection())
                 } catch (_: Exception) {
                 }
             }
         } catch (_: java.util.concurrent.RejectedExecutionException) {
+        }
+    }
+
+    /**
+     * GET /api/pair over USB, as an app that keeps a key of its own per computer: it sends the key it holds for the
+     * plugged-in computer (the one whose certificate the tunnel is pinned to, so the key goes nowhere else), and the agent
+     * hands the same key back, or a new one when this phone has none of its own there yet. It runs about once a minute, so
+     * without the key it holds the agent could not tell a refresh from a new pairing.
+     */
+    private fun pairingConnection(): HttpURLConnection {
+        val pin = UsbKey.pin(context)
+        return usbConnection("/api/pair", pin).apply {
+            setRequestProperty("X-PhoneBox-Pairing", "2")
+            setRequestProperty("X-PhoneBox-Device", deviceId)
+            setRequestProperty("X-PhoneBox-Model", deviceModel)
+            pcs.firstOrNull { it.id.equals(pin, ignoreCase = true) }?.let { setRequestProperty("X-PhoneBox-Wifi-Key", currentKey(it)) }
         }
     }
 
@@ -789,7 +884,7 @@ class AgentLink(private val context: Context) {
                 if (!closed) {
                     // an older agent sends no list: keep the MACs already stored instead of forgetting them
                     val pc = Pc(fingerprint, name, (0 until hosts.length()).map { hosts.getString(it) }, j.getInt("port"), j.getString("token"),
-                        reportedMacs ?: pcs.firstOrNull { it.id == fingerprint }?.macs ?: emptyList())
+                        reportedMacs ?: pcs.firstOrNull { it.id == fingerprint }?.macs ?: emptyList(), KeyUpgrade.isOwnKey(j))
                     savePcs(pcs.filter { it.id != pc.id && !(name.isNotEmpty() && it.name == name) } + pc, pc.id)
                 }
             }
@@ -939,6 +1034,9 @@ class AgentLink(private val context: Context) {
                 c.doOutput = true
                 c.setRequestProperty("Content-Type", "application/json")
                 c.setRequestProperty("X-PhoneBox-Model", deviceModel)
+                // a key of this phone's own, tied to this id: the phone's pages and widget rights follow the key
+                c.setRequestProperty("X-PhoneBox-Pairing", "2")
+                c.setRequestProperty("X-PhoneBox-Device", deviceId)
                 c.outputStream.use { it.write(JSONObject().put("code", link.code).toString().toByteArray()) }
                 when (c.responseCode) {
                     200 -> {}
@@ -956,7 +1054,7 @@ class AgentLink(private val context: Context) {
                     // an empty report (an adapter briefly not eligible) must not wipe the MACs already stored for it
                     val id = link.fingerprint.lowercase()
                     val pc = Pc(id, link.pc, hosts, j.optInt("port", link.port), j.getString("token"),
-                        reportedMacs ?: pcs.firstOrNull { it.id == id }?.macs ?: emptyList())
+                        reportedMacs ?: pcs.firstOrNull { it.id == id }?.macs ?: emptyList(), KeyUpgrade.isOwnKey(j))
                     val (list, active) = afterPairing(pcs, activeId, pc)
                     savePcs(list, active)
                     // the connection is rebuilt only when it goes to this computer: as the first one, or a new key for
@@ -1013,6 +1111,10 @@ class AgentLink(private val context: Context) {
 
         /** The pairing lock of every AgentLink (see [pcsLock]). */
         private val PAIRING_LOCK = Any()
+        /** Each computer as saved last by any AgentLink of this process (see [currentKey]). */
+        private val LATEST = java.util.concurrent.ConcurrentHashMap<String, Pc>()
+        /** The last [KeyUpgrade] try per computer, for every AgentLink of this process. */
+        private val UPGRADE_TRIES = HashMap<String, KeyUpgrade.Attempt>()
         private var search: Pair<String, java.util.concurrent.FutureTask<String?>>? = null
         private val backOff = SearchBackOff()
 
@@ -1211,7 +1313,7 @@ class TrackpadSocket(private val link: AgentLink) {
     private fun connect(pc: AgentLink.Pc) {
         val hosts = link.addresses(pc)
         val port = pc.port
-        val token = pc.token
+        val token = link.currentKey(pc)
         val pin = pc.id
         val f = link.getPinnedFactory(pin)
 

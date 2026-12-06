@@ -52,6 +52,10 @@ var localAuth = LocalAuth.Load(configDir, Port);
 LocalAuth.HookHeaderFile = localAuth.HeaderFile;
 var configStore = new ConfigStore(configPath);
 configStore.PersistGenerated(); // keep the Wi-Fi token stable across restarts
+// each phone's own Wi-Fi key (only their hashes, in phones.json next to the config); it takes note of the shared key now,
+// so a later "New key (unpair phones)" or turning the shared key off is noticed (see PhoneKeys.SettingsSaved)
+var phoneKeys = new PhoneKeys(configDir);
+phoneKeys.SettingsSaved(configStore.Get().Lan);
 var lanCfg = configStore.Get().Lan;
 // a port Windows reserves or another program holds would stop the whole agent when it starts listening: Wi-Fi stays off
 // instead, and Settings says why (/api/lan "portProblem")
@@ -99,6 +103,7 @@ builder.Logging.AddSimpleConsole(o => { o.SingleLine = true; o.TimestampFormat =
 builder.Services.ConfigureHttpJsonOptions(o => o.SerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.CamelCase);
 
 builder.Services.AddSingleton(configStore);
+builder.Services.AddSingleton(phoneKeys);
 builder.Services.AddSingleton(endpoint);
 builder.Services.AddSingleton(localAuth);
 builder.Services.AddSingleton(usb);
@@ -340,7 +345,7 @@ app.MapGet("/api/latency", () => Results.Json(timings.Summary()));
 var gate = new RequestGate(Port, SameOrigins, usb, activeLanPort, configStore,
     ctx => ctx.Request.Method == "GET" && ctx.Request.Path == "/api/controls/spotify/callback"
         && app.Services.GetRequiredService<SpotifyControl>().HasPendingState(ctx.Request.Query["state"]),
-    app.Logger, localAuth);
+    app.Logger, localAuth) { Phones = phoneKeys };
 app.UseWebSockets();
 app.UseRouting();
 app.Use(gate.InvokeAsync);
@@ -348,8 +353,9 @@ app.Use(gate.InvokeAsync);
 app.Map("/api/trackpad", TrackpadHandler.HandleEndpoint);
 
 // ---------------------------------------------------------------- Wi-Fi pairing (local / USB only)
-// The phone calls this through the USB tunnel and stores everything it needs to connect over Wi-Fi.
-app.MapGet("/api/pair", (HttpRequest req, ConfigStore cfg) =>
+// The phone calls this through the USB tunnel (about once a minute while plugged in) and stores everything it needs to
+// connect over Wi-Fi: its own key, kept from one call to the next (see PhoneKeys.ForUsbPairing).
+app.MapGet("/api/pair", (HttpRequest req, ConfigStore cfg, PhoneKeys phones) =>
 {
     var connection = req.HttpContext.Connection;
     if (connection.LocalPort != usb.Port ||
@@ -357,12 +363,17 @@ app.MapGet("/api/pair", (HttpRequest req, ConfigStore cfg) =>
         return Results.StatusCode(StatusCodes.Status403Forbidden);
     var lan = cfg.Get().Lan;
     if (!lan.Enabled || lanCert is null) return Results.Json(new { enabled = false, pc = Environment.MachineName });
+    var (token, kind, error) = phones.ForUsbPairing(lan, req.Headers);
+    // an app that would not keep a key of its own, once the shared key is off: no answer it would store, so it keeps its
+    // pairing as it is (and the agent offers the app update over USB)
+    if (token is null) return Results.Json(new { error }, statusCode: StatusCodes.Status403Forbidden);
     return Results.Json(new
     {
         enabled = true,
         pc = Environment.MachineName,
         port = lanCfg.Port,
-        token = lan.Token,
+        token,
+        key = kind,
         fingerprint = Lan.Fingerprint(lanCert),
         hosts = Lan.Addresses(),
         macs = WakeOnLan.LocalMacs(),
@@ -400,8 +411,24 @@ app.MapPost("/api/pair/start", (ConfigStore cfg, PairingCodes codes) =>
 });
 app.MapPost("/api/pair/cancel", (long attempt, PairingCodes codes) => { codes.Cancel(attempt); return Results.Ok(); });
 app.MapGet("/api/pair/status", (PairingCodes codes) => Results.Json(new { claims = codes.Claims }));
-app.MapPost("/api/pair/claim", (HttpRequest req, ConfigStore cfg, PairingCodes codes) =>
-    ClaimPairingAsync(req, cfg, codes, lanCert, lanCfg.Port, app.Logger));
+app.MapPost("/api/pair/claim", (HttpRequest req, ConfigStore cfg, PairingCodes codes, PhoneKeys phones) =>
+    ClaimPairingAsync(req, cfg, codes, phones, lanCert, lanCfg.Port, app.Logger));
+// A phone paired before per-phone keys trades the shared key for one of its own, once, without pairing again.
+app.MapPost("/api/pair/upgrade", (HttpContext ctx, PhoneKeys phones) => UpgradePairing(ctx, phones, app.Logger));
+
+// Settings › Wi-Fi & Tailscale: the phones with a key of their own, and revoking one (local only: not a Wi-Fi or USB path).
+app.MapGet("/api/lan/phones", (ConfigStore cfg, PhoneKeys phones) => Results.Json(PhoneList(cfg.Get(), phones)));
+app.MapDelete("/api/lan/phones/{id}", (string id, PhoneKeys phones) =>
+{
+    var revoked = phones.Revoke(id);
+    if (revoked == PhoneKeys.Revoked.NotFound) return Results.NotFound(new { error = "no such phone" });
+    app.Logger.LogInformation("phone key {Id} revoked", id);
+    // refused at once either way; unsaved, it would come back with a restart, so the page must say so (the agent keeps
+    // trying to write it meanwhile)
+    if (revoked == PhoneKeys.Revoked.NotSaved)
+        return Results.Json(new { error = PhoneKeys.NotSaved + ": check that PhoneBox can write to " + phones.FilePath }, statusCode: StatusCodes.Status500InternalServerError);
+    return Results.Ok(new { ok = true });
+});
 
 app.MapGet("/api/lan", (ConfigStore cfg) => Results.Json(new
 {
@@ -523,6 +550,8 @@ app.MapPut("/api/settings", async (HttpRequest req, ConfigStore cfg, ControlDeck
     lock (IconCommit) err = cfg.Save(body, expected, out savedVersion);
     if (err == ConfigStore.Conflict) return Results.Json(new { error = err }, statusCode: StatusCodes.Status409Conflict);
     if (err is not null) return Results.BadRequest(new { error = err });
+    // a new shared key unpairs every phone; turning the shared key off ends what phones still have open with it
+    phoneKeys.SettingsSaved(cfg.Get().Lan);
     deck.StopDisabledControls();
     photos.SettingsSaved();
     cameras.SettingsSaved();
@@ -1612,25 +1641,92 @@ public partial class Program
     /// POST /api/pair/claim. Wi-Fi is checked again once the body has arrived, with the settings that answer the claim:
     /// a claim still waiting for its body when Wi-Fi is turned off is refused and does not use up the code.
     /// </summary>
-    internal static async Task<IResult> ClaimPairingAsync(HttpRequest req, ConfigStore cfg, PairingCodes codes,
+    internal static async Task<IResult> ClaimPairingAsync(HttpRequest req, ConfigStore cfg, PairingCodes codes, PhoneKeys phones,
         System.Security.Cryptography.X509Certificates.X509Certificate2? lanCert, int lanPort, ILogger log)
     {
         if (!cfg.Get().Lan.Enabled || lanCert is null || req.ContentLength is > 1024) return Results.StatusCode(StatusCodes.Status403Forbidden);
         var code = await PairingCodes.ReadClaimCodeAsync(req);
         var lan = cfg.Get().Lan;
+        // A key of its own only for an app that keeps one and names its device (the id its pages, widget rights and name
+        // are kept under). An older Android app names none on a claim, and the iOS app's USB cable link proves the computer
+        // with an HMAC over the key the phone holds (the agent keeps only hashes of per-phone keys): both get the shared key
+        // while it is accepted, and are told what to do otherwise. Decided before the code is used up.
+        var (own, refusal) = PhoneKeys.PairingRule(lan, req.Headers);
+        if (refusal is not null) return Results.Json(new { error = refusal }, statusCode: StatusCodes.Status426UpgradeRequired);
+        // full: refused before the code is used up, so the owner can revoke a phone and scan the same code again
+        if (own && phones.Full) return Results.Json(new { error = PhoneKeys.TooMany }, statusCode: StatusCodes.Status503ServiceUnavailable);
         if (!lan.Enabled || code is null || !codes.Claim(code, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()))
             return Results.StatusCode(StatusCodes.Status403Forbidden);
+        string token;
+        if (!own) token = lan.Token!;
+        // a key of its own; an unused one the same phone was given a moment ago by a claim (an answer lost on the way) is replaced
+        else if (phones.Issue(req.Headers["X-PhoneBox-Device"].ToString(), req.Headers["X-PhoneBox-Model"].ToString(), "code",
+            PhoneKeys.Replace.Unused) is { } issued) token = issued.Key;
+        else return Results.Json(new { error = PhoneKeys.TooMany }, statusCode: StatusCodes.Status503ServiceUnavailable);
         log.LogInformation("phone paired over Wi-Fi ({Model})", req.Headers["X-PhoneBox-Model"].ToString());
         return Results.Json(new
         {
             enabled = true,
             pc = Environment.MachineName,
             port = lanPort,
-            token = lan.Token,
+            token,
+            key = own ? "phone" : "shared",
             fingerprint = Lan.Fingerprint(lanCert),
             hosts = Lan.Addresses(),
             macs = WakeOnLan.LocalMacs(),
         });
+    }
+
+    /// <summary>
+    /// POST /api/pair/upgrade, over Wi-Fi with the old shared key only: a key of the phone's own, so an app paired before
+    /// per-phone keys moves over without pairing again. 409 for a phone that already has one (the app then knows), 403 for
+    /// anything else (USB has its own way, GET /api/pair). Whoever holds a copy of the shared key can ask too, under any
+    /// device id, so <see cref="PhoneKeys.Upgrade"/> limits it: a device id is required, a device already using a key of
+    /// its own gets none (409), one traded key per device, and a limit of their own for traded keys.
+    /// </summary>
+    internal static IResult UpgradePairing(HttpContext ctx, PhoneKeys phones, ILogger log)
+    {
+        if (PhoneKeys.Of(ctx) is not null) return Results.Json(new { error = "this phone already has a key of its own" }, statusCode: StatusCodes.Status409Conflict);
+        if (!PhoneKeys.CameWithSharedKey(ctx)) return Results.Json(new { error = "only with the shared Wi-Fi key" }, statusCode: StatusCodes.Status403Forbidden);
+        var headers = ctx.Request.Headers;
+        var (issued, refusal) = phones.Upgrade(headers["X-PhoneBox-Device"].ToString(), headers["X-PhoneBox-Model"].ToString());
+        return refusal switch
+        {
+            PhoneKeys.UpgradeRefusal.NoDevice => Results.Json(new { error = "name this phone's device id (X-PhoneBox-Device)" }, statusCode: StatusCodes.Status400BadRequest),
+            PhoneKeys.UpgradeRefusal.InUse => Results.Json(new { error = "this phone already has a key of its own" }, statusCode: StatusCodes.Status409Conflict),
+            PhoneKeys.UpgradeRefusal.TooMany => Results.Json(new { error = PhoneKeys.TooMany }, statusCode: StatusCodes.Status503ServiceUnavailable),
+            _ => Upgraded(issued!.Value.Key),
+        };
+
+        IResult Upgraded(string key)
+        {
+            log.LogInformation("phone moved from the shared Wi-Fi key to its own ({Model})", headers["X-PhoneBox-Model"].ToString());
+            return Results.Json(new { token = key, key = "phone" });
+        }
+    }
+
+    /// <summary>GET /api/lan/phones: what Settings lists. Never a key or a hash.</summary>
+    internal static object PhoneList(AgentConfig cfg, PhoneKeys phones)
+    {
+        var (sharedAt, sharedModel) = phones.SharedKeyLastUsed;
+        return new
+        {
+            acceptSharedKey = cfg.Lan.AcceptSharedKey,
+            sharedKeyLastUsed = sharedAt,
+            sharedKeyModel = sharedModel,
+            // a revoke holds in memory but phones.json could not be written: it would come back with a restart
+            unsaved = phones.Unsaved,
+            phones = phones.All().Select(p => new
+            {
+                id = p.Id,
+                model = p.Model,
+                // the name given to this phone in Settings › Phones, when it has one
+                name = cfg.Phones.FirstOrDefault(c => c.Id == p.Device)?.Name is { Length: > 0 } n ? n : null,
+                via = p.Via,
+                created = p.Created,
+                lastSeen = p.LastSeen,
+            }).ToList(),
+        };
     }
 
     /// <summary>

@@ -7,9 +7,9 @@ using System.Security.Cryptography.X509Certificates;
 namespace PhoneBox.Agent;
 
 /// <summary>
-/// Wi-Fi / Tailscale access. The phone pairs over USB: it receives the PC's addresses, a shared token and
-/// the SHA-256 fingerprint of a self-signed TLS certificate. Afterwards it talks HTTPS to the LAN port and
-/// trusts only that exact certificate (pinning), so nobody on the network can read or impersonate the agent.
+/// Wi-Fi / Tailscale access. The phone pairs over USB or with a QR code: it receives the PC's addresses, a key of its own
+/// (see <see cref="PhoneKeys"/>) and the SHA-256 fingerprint of a self-signed TLS certificate. Afterwards it talks HTTPS to
+/// the LAN port and trusts only that exact certificate (pinning), so nobody on the network can read or impersonate the agent.
 /// </summary>
 public static class Lan
 {
@@ -164,7 +164,7 @@ public static class Lan
         // the Steam library widget: the list of installed games, an installed game's cover (the tiles' <img>), and starting a
         // game (off unless the asking widget, on an enabled page, allows it). /api/steam/games, the settings page's picker, stays local.
         || path == "/api/steam/library" || path == "/api/steam/cover" || path == "/api/steam/launch"
-        || path.StartsWithSegments("/api/widget") || path.StartsWithSegments("/api/calendar") || path.StartsWithSegments("/api/feeds") || path.StartsWithSegments("/api/photos") || path == "/api/camera" || path == "/api/spectrum" || path.StartsWithSegments("/api/docker") || path.StartsWithSegments("/api/obs") || path.StartsWithSegments("/api/discord") || path == "/api/steam" || path == "/api/steam/avatar" || path == "/api/slack" || path.StartsWithSegments("/api/batteries") || path.StartsWithSegments("/api/ha/states") || path.StartsWithSegments("/api/ha/toggle") || path.StartsWithSegments("/api/approvals") || path.StartsWithSegments("/api/rules/pause") || path.StartsWithSegments("/api/phone/battery") || path.StartsWithSegments("/api/stream") || path.StartsWithSegments("/api/trackpad") || path == "/api/pair/claim" || path == "/api/wake/macs" || path == "/api/bridge/clipboard" || path == "/api/bridge/stream" || path == "/api/bridge/notification" || IsWebhook(path);
+        || path.StartsWithSegments("/api/widget") || path.StartsWithSegments("/api/calendar") || path.StartsWithSegments("/api/feeds") || path.StartsWithSegments("/api/photos") || path == "/api/camera" || path == "/api/spectrum" || path.StartsWithSegments("/api/docker") || path.StartsWithSegments("/api/obs") || path.StartsWithSegments("/api/discord") || path == "/api/steam" || path == "/api/steam/avatar" || path == "/api/slack" || path.StartsWithSegments("/api/batteries") || path.StartsWithSegments("/api/ha/states") || path.StartsWithSegments("/api/ha/toggle") || path.StartsWithSegments("/api/approvals") || path.StartsWithSegments("/api/rules/pause") || path.StartsWithSegments("/api/phone/battery") || path.StartsWithSegments("/api/stream") || path.StartsWithSegments("/api/trackpad") || path == "/api/pair/claim" || path == "/api/pair/upgrade" || path == "/api/wake/macs" || path == "/api/bridge/clipboard" || path == "/api/bridge/stream" || path == "/api/bridge/notification" || IsWebhook(path);
 
     /// <summary>
     /// The one Wi-Fi path that needs no key: a phone pairing without USB trades a one-time code for it (see
@@ -241,13 +241,28 @@ public static class Lan
 
     internal enum LanAccess { Denied, Phone, Webhook, PairingClaim }
 
-    internal static LanAccess AuthorizeRequest(LanConfig lan, string method, PathString path, string origin, string? authorization, string? queryToken)
+    internal static LanAccess AuthorizeRequest(LanConfig lan, string method, PathString path, string origin, string? authorization, string? queryToken) =>
+        AuthorizeRequest(lan, null, method, path, origin, authorization, queryToken, out _);
+
+    /// <summary>
+    /// Who a Wi-Fi request is. <see cref="LanAccess.Phone"/> with <paramref name="phone"/> set: a phone's own key, found by
+    /// its hash (see <see cref="PhoneKeys.FindKey"/>); with <paramref name="phone"/> null: the old shared key, while
+    /// <see cref="LanConfig.AcceptSharedKey"/> is on.
+    /// </summary>
+    internal static LanAccess AuthorizeRequest(LanConfig lan, PhoneKeys? phones, string method, PathString path, string origin,
+        string? authorization, string? queryToken, out PhoneKey? phone)
     {
+        phone = null;
         if (!lan.Enabled || origin != "" || !AllowedOverLan(path)) return LanAccess.Denied;
+        if (phones?.Find(authorization) is { } own)
+        {
+            phone = own;
+            return LanAccess.Phone;
+        }
         // A hand-edited config can give both keys the same value. Every webhook sender then holds the phone key too,
         // and the agent cannot tell them apart, so that value is not trusted as a phone key until one of them changes.
         var sharedKey = string.Equals(lan.Token, lan.WebhookToken, StringComparison.Ordinal);
-        if (!sharedKey && !string.IsNullOrEmpty(lan.Token) && Matches(authorization, lan.Token)) return LanAccess.Phone;
+        if (lan.AcceptSharedKey && !sharedKey && !string.IsNullOrEmpty(lan.Token) && Matches(authorization, lan.Token)) return LanAccess.Phone;
         // the webhook key only sends: GET/DELETE /api/push with it is refused like any path it does not open
         if (CarriesWebhookKey(lan, method, path, authorization, queryToken)) return LanAccess.Webhook;
         if (IsPairingClaim(method, path)) return LanAccess.PairingClaim;

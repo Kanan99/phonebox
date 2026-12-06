@@ -255,7 +255,7 @@ public sealed class PairingTests
             ctx.Request.ContentType = "application/json";
             ctx.Request.Body = new GatedMemoryStream(System.Text.Encoding.UTF8.GetBytes($$"""{"code":"{{code}}"}"""), entered, release.Task);
 
-            var claim = Program.ClaimPairingAsync(ctx.Request, cfg, codes, cert, 8766, Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance);
+            var claim = Program.ClaimPairingAsync(ctx.Request, cfg, codes, new PhoneKeys(), cert, 8766, Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance);
             try
             {
                 await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));

@@ -11,7 +11,8 @@ namespace PhoneBox.Agent;
 /// <item>The phone's USB tunnel ends on a port of its own (UsbLink): every app on the phone can reach the tunnel, so it is
 /// TLS with the certificate the app pins (handed over adb), needs the key the PhoneBox app made (read over adb), and serves
 /// only the phone API.</item>
-/// <item>The optional Wi-Fi port only serves the phone API, only over TLS, and only with the paired token.</item>
+/// <item>The optional Wi-Fi port only serves the phone API, only over TLS, and only with a phone's own key (or the old
+/// shared key while Settings still accepts it); a revoked key is refused at once and ends what that phone has open.</item>
 /// <item>The coding-agent hooks' own listener (see <see cref="HookTransport"/>): a Unix socket in a private folder, or a
 /// loopback TLS port whose key the hooks pin. It serves the hooks' endpoints alone, with the local key.</item>
 /// </list>
@@ -52,16 +53,20 @@ internal sealed class RequestGate(int localPort, string[] sameOrigins, UsbLink u
     /// <summary>
     /// True while a request on this port with this key may reach a phone path: the USB key check or the Wi-Fi check, the
     /// same ones <see cref="InvokeAsync"/> makes. A stream that stays open asks again with what its request carried, so a
-    /// key that is revoked (a new Wi-Fi key, Wi-Fi turned off, a phone unplugged) ends it. Never true for the local port.
+    /// key that is revoked (a phone's key revoked in Settings, a new shared key, Wi-Fi turned off, a phone unplugged) ends
+    /// it. Never true for the local port.
     /// </summary>
     public bool PhoneAllowed(int port, bool isHttps, string method, PathString path, string origin, string? authorization)
     {
         if (!isHttps) return false;
         if (port == usb.Port) return usb.Authorize(method, path, origin, authorization) == UsbLink.Access.Allowed;
         if (lanPort is { } wifi && port == wifi)
-            return Lan.AuthorizeRequest(config.Get().Lan, method, path, origin, authorization, null) == Lan.LanAccess.Phone;
+            return Lan.AuthorizeRequest(config.Get().Lan, Phones, method, path, origin, authorization, null, out _) == Lan.LanAccess.Phone;
         return false;
     }
+
+    /// <summary>The phones' own Wi-Fi keys (see <see cref="PhoneKeys"/>); in memory only unless Program.cs hands over the agent's.</summary>
+    internal PhoneKeys Phones { get; init; } = new();
 
     /// <summary>Limits keyless pairing claims over Wi-Fi per address (see <see cref="PairingClaimLimiter"/>).</summary>
     internal PairingClaimLimiter ClaimLimiter { get; init; } = new();
@@ -107,8 +112,8 @@ internal sealed class RequestGate(int localPort, string[] sameOrigins, UsbLink u
             // reads or deletes pushed values), in a header or, for senders that cannot set headers, in ?token= (URLs end
             // up in logs, so it must not be the phone's key).
             var lan = config.Get().Lan;
-            var access = Lan.AuthorizeRequest(lan, ctx.Request.Method, ctx.Request.Path, origin,
-                ctx.Request.Headers.Authorization, ctx.Request.Query["token"]);
+            var access = Lan.AuthorizeRequest(lan, Phones, ctx.Request.Method, ctx.Request.Path, origin,
+                ctx.Request.Headers.Authorization, ctx.Request.Query["token"], out var phone);
             if (access == Lan.LanAccess.Denied)
             {
                 ctx.Response.StatusCode = StatusCodes.Status403Forbidden;
@@ -135,6 +140,31 @@ internal sealed class RequestGate(int localPort, string[] sameOrigins, UsbLink u
                 await next();
                 return;
             }
+            if (phone is not null)
+            {
+                ctx.Items[PhoneKeys.PhoneItem] = phone;
+                // The key says which phone this is. The id the request names is replaced with the one fixed at pairing, so
+                // everything downstream that reads X-PhoneBox-Device (its pages, which widgets may act, the phone list)
+                // sees that phone, and a phone cannot pass for another by sending another id. A request that names none
+                // (the trackpad's hand-written WebSocket upgrade, which sends no model either) is left without one, so it
+                // does not overwrite the phone's entry in the phone list with an empty model.
+                var bound = Phones.Seen(phone, ctx.Request.Headers["X-PhoneBox-Device"].ToString());
+                if (ctx.Request.Headers.ContainsKey("X-PhoneBox-Device"))
+                {
+                    if (bound is not null) ctx.Request.Headers["X-PhoneBox-Device"] = bound;
+                    else ctx.Request.Headers.Remove("X-PhoneBox-Device");
+                }
+                // the same item a browser session's request carries: when the key is revoked, the response is cut off and
+                // a WebSocket (the trackpad) closed, so a revoked phone keeps nothing open
+                ctx.Items[LocalAuth.SessionEndItem] = Phones.EndOf(phone);
+            }
+            else
+            {
+                ctx.Items[PhoneKeys.SharedKeyItem] = true;
+                Phones.SharedKeySeen(ctx.Request.Headers["X-PhoneBox-Model"].ToString());
+                ctx.Items[LocalAuth.SessionEndItem] = Phones.SharedKeyEnd;
+            }
+            session = localAuth.BindToSession(ctx);
         }
         else
         {

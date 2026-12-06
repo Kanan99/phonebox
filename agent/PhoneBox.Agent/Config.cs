@@ -372,8 +372,18 @@ public sealed class LanConfig
     /// <summary>Also accept the phone over Wi-Fi (HTTPS + token, paired over USB). Requires an agent restart.</summary>
     public bool Enabled { get; set; }
     public int Port { get; set; } = 8766;
-    /// <summary>Shared secret handed to the phone over USB. Empty = generate a new one (forces re-pairing).</summary>
+    /// <summary>
+    /// The old shared key, which every phone paired before per-phone keys holds. Phones now get keys of their own
+    /// (<see cref="PhoneKeys"/>); this one is still accepted while <see cref="AcceptSharedKey"/> is on, so those phones keep
+    /// working and trade it for their own key. Empty = generate a new one, which also unpairs every phone.
+    /// </summary>
     public string? Token { get; set; }
+    /// <summary>
+    /// Accept <see cref="Token"/> from phones paired before per-phone keys. On by default: the agent cannot know which phones
+    /// still hold it (one left in a drawer has not asked since), so turning it off is the owner's call, once Settings shows
+    /// it unused. The iOS app still pairs with it while this is on (its USB cable link proves the computer with this key).
+    /// </summary>
+    public bool AcceptSharedKey { get; set; } = true;
     /// <summary>Separate key for the webhook API from other machines (push/notify/goto/refresh only). May appear in URLs.</summary>
     public string? WebhookToken { get; set; }
 }

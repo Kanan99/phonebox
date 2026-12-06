@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Security: each phone now has a Wi-Fi key of its own, revocable one by one. Every paired phone used to hold the
+  same key, so a lost or sold phone (or a copy of its app data) kept access until every phone was unpaired, and the
+  agent took the phone's id from what the request said. Pairing over USB or with the QR code now hands out a random
+  key per phone; the agent stores only its hash (`phones.json`, owner-only) and takes the device id from it.
+  **Settings › General › Wi-Fi & Tailscale** lists the phones with their last use, and **Revoke** cuts one off at once,
+  ending its open streams. Phones paired earlier keep working: the updated app trades the shared key for its own
+  without pairing again, and **Accept the old shared key** (on for now) can be turned off once nothing uses it (keys
+  already traded and in use stay until revoked). Older apps and iPhones still pair with the shared key while it is
+  accepted. **New key (unpair phones)** now also revokes every phone's key.
 - Security: the Android app's data is no longer backed up or copied to a new phone (adb backup, Google backup and
   device-to-device transfer are all off), since its preferences hold the paired computers' Wi-Fi keys and the USB key;
   a new phone pairs again. A pairing link (QR code, `phonebox://pair`) can come from anyone, so it no longer takes

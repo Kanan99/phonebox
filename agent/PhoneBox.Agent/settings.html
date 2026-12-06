@@ -1130,6 +1130,9 @@ body.solo #general > h2, body.solo #general > .lead { display: none; }
           <div class="field"><label data-i18n="s.wifi.addresses">Addresses offered to the phone</label><div id="lanHosts" class="hint">—</div></div>
         </div>
         <div class="row"><button class="btn primary" id="lanPair" data-i18n="s.wifi.pair">Pair a phone over Wi-Fi</button><button class="btn" id="lanRegen" data-i18n="s.wifi.newKey">New key (unpair phones)</button><span class="hint" id="lanStatus"></span></div>
+        <div id="lanPhones" style="margin-top:12px"></div>
+        <div class="row" style="margin-top:8px"><label class="switch"><input type="checkbox" data-bind="lan.acceptSharedKey"><span></span></label> <span>Accept the old shared key</span></div>
+        <p class="hint" style="margin:4px 0 0"><span id="lanShared"></span> Phones paired before each phone had its own key share one key; an updated PhoneBox app trades it for its own the next time it connects. Turn this off once it has gone unused for a while: a phone still on it then has to pair again. Keys already traded for it stay until you revoke them (those never used are revoked with the switch). iPhones still pair with the shared key, so leave it on while you use the iOS app.</p>
       </div>
       <div class="card" data-status="updates.auto" data-area="system">
         <h3 data-i18n="s.updates.title">Updates</h3>
@@ -4991,6 +4994,48 @@ function renderLanStatus() {
     : lanInfo.active ? t('s.wifi.listening', { port: lanInfo.port }) : t('s.wifi.restartToListen');
 }
 
+// The phones with a Wi-Fi key of their own, each with Revoke: a lost or sold phone is cut off alone, and what it has
+// open ends. "Last used" moves with every request a phone makes, so the rows are rebuilt only when the list itself
+// changes (a phone paired, revoked or renamed); each tick only rewrites the texts, and a Revoke button is never
+// replaced under the pointer.
+let lanPhonesShown = '';
+const lanPhoneHints = new Map(); // phone id -> its "paired · last used" text
+async function loadLanPhones() {
+  let r;
+  try { r = await (await fetch('/api/lan/phones')).json(); } catch (_) { return; }
+  if (!Array.isArray(r?.phones)) return;
+  const when = (ms) => ms ? new Date(ms).toLocaleString() : tc('not yet');
+  const via = { usb: tc('over USB'), code: tc('with the QR code'), upgrade: tc('traded for the old shared key') };
+  const hint = (p) => tcv('paired {paired} {via} · last used {seen}', { paired: when(p.created), via: via[p.via] || '', seen: when(p.lastSeen) });
+  $('lanShared').textContent = (r.unsaved ? tc('phones.json could not be saved: a revoked key would come back when PhoneBox restarts. ') : '')
+    + (r.sharedKeyLastUsed
+      ? tcv('The old shared key was last used {when}{by}.', { when: when(r.sharedKeyLastUsed), by: r.sharedKeyModel ? ` (${r.sharedKeyModel})` : '' })
+      : tc('No phone has used the old shared key since this version.'));
+  const key = JSON.stringify(r.phones.map((p) => [p.id, p.model, p.name, p.via, p.created]));
+  if (key === lanPhonesShown) {
+    for (const p of r.phones) { const el = lanPhoneHints.get(p.id); if (el) el.textContent = hint(p); }
+    return;
+  }
+  lanPhonesShown = key;
+  lanPhoneHints.clear();
+  const revoke = async (p, label) => {
+    if (!confirm(tcv('Revoke the Wi-Fi key of {phone}? It stops working at once; the phone has to pair again.', { phone: label }))) return;
+    const res = await fetch('/api/lan/phones/' + encodeURIComponent(p.id), { method: 'DELETE' }).catch(() => null);
+    const j = res ? await res.json().catch(() => ({})) : {};
+    toast(res?.ok ? tcv('{phone} can no longer connect over Wi-Fi', { phone: label }) : (j.error || tc('Could not revoke the key')), !res?.ok);
+    loadLanPhones();
+  };
+  $('lanPhones').replaceChildren(h('b', {}, tc('Phones with their own Wi-Fi key')),
+    ...(r.phones.length ? r.phones.map((p) => {
+      const label = p.name || p.model || tc('Phone');
+      const text = h('span', { class: 'hint' }, hint(p));
+      lanPhoneHints.set(p.id, text);
+      return h('div', { class: 'row', style: { marginTop: '6px' } },
+        h('span', {}, label), text,
+        h('button', { class: 'btn sm danger', onclick: () => revoke(p, label) }, tc('Revoke')));
+    }) : [h('p', { class: 'hint', style: { margin: '4px 0 0' } }, tc('None yet: a phone gets its own key when it pairs, or when an updated app next connects.'))]));
+}
+
 async function loadInfo() {
   try {
     const i = await (await fetch('/api/info')).json();
@@ -5049,6 +5094,7 @@ async function loadInfo() {
       : tc('No LAN or Tailscale address found');
     lanInfo = lan;
     renderLanStatus();
+    loadLanPhones();
     $('restartBtn').hidden = !lan.restartNeeded;
     renderUpdate(await (await fetch('/api/update')).json());
     renderWebhooks(lan);

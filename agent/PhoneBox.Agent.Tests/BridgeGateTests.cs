@@ -44,13 +44,17 @@ public sealed class BridgeGateTests : IAsyncLifetime
         _config = Path.Combine(_root, "config.json");
         _store = new ConfigStore(_config);
         WriteConfig(wifiOn: true, wifiKey: WifiKey, clipboard: true);
+        _phones = new PhoneKeys(_root);
+        _phones.SettingsSaved(_store.Get().Lan); // as Program.cs does at start
     }
 
-    private void WriteConfig(bool wifiOn, string wifiKey, bool clipboard)
+    private readonly PhoneKeys _phones;
+
+    private void WriteConfig(bool wifiOn, string wifiKey, bool clipboard, bool acceptSharedKey = true)
     {
         static string Bool(bool b) => b ? "true" : "false";
         File.WriteAllText(_config, "{\"lan\":{\"enabled\":" + Bool(wifiOn) + ",\"token\":\"" + wifiKey + "\",\"webhookToken\":\"" + WebhookKey
-            + "\"},\"bridge\":{\"clipboard\":" + Bool(clipboard) + "}"
+            + "\",\"acceptSharedKey\":" + Bool(acceptSharedKey) + "},\"bridge\":{\"clipboard\":" + Bool(clipboard) + "}"
             // keys MQTT fills: a subscription's and a toggle action's state key (MQTT itself off: they stay MQTT's)
             + ",\"mqtt\":{\"subscriptions\":[{\"topic\":\"home/temp\",\"key\":\"sensor-temp\"}],\"actions\":[{\"id\":\"lock\","
             + "\"kind\":\"toggle\",\"topic\":\"home/lock/set\",\"payload\":\"ON\",\"payloadOff\":\"OFF\",\"stateKey\":\"lock-state\"}]}}");
@@ -96,7 +100,8 @@ public sealed class BridgeGateTests : IAsyncLifetime
         _usb.SetKey("serial1", UsbKey);
         _auth = LocalAuth.Load(_root, _local, () => _now);
         var gate = new RequestGate(_local, [$"http://127.0.0.1:{_local}", $"http://localhost:{_local}"], _usb, _wifi, _store,
-            ctx => ctx.Request.Path == "/api/controls/spotify/callback" && ctx.Request.Query["state"] == "pending", NullLogger.Instance, _auth);
+            ctx => ctx.Request.Path == "/api/controls/spotify/callback" && ctx.Request.Query["state"] == "pending", NullLogger.Instance, _auth)
+            { Phones = _phones };
         // as Program.cs does: the panel's /agent/api/… is /api/… on the local port, before routing and the gate
         app.Use((ctx, next) =>
         {
@@ -144,7 +149,23 @@ public sealed class BridgeGateTests : IAsyncLifetime
                 await Task.Delay(100, ctx.RequestAborted);
             }
         });
-        app.Map("/api/test-socket", async (HttpContext ctx) =>
+        // the same, on paths the Wi-Fi port serves (the live stream's and the trackpad's namespaces), and an endpoint that
+        // says which device the request is for
+        app.MapGet("/api/stream/test", async (HttpContext ctx) =>
+        {
+            ctx.Response.ContentType = "text/event-stream";
+            while (!ctx.RequestAborted.IsCancellationRequested)
+            {
+                await ctx.Response.WriteAsync("data: x\n\n", ctx.RequestAborted);
+                await ctx.Response.Body.FlushAsync(ctx.RequestAborted);
+                await Task.Delay(100, ctx.RequestAborted);
+            }
+        });
+        app.MapGet("/api/state/device", (HttpContext ctx) => Results.Text(ctx.Request.Headers["X-PhoneBox-Device"].ToString()));
+        app.MapPost("/api/pair/upgrade", (HttpContext ctx) => Program.UpgradePairing(ctx, _phones, NullLogger.Instance));
+        app.Map("/api/trackpad/test", TestSocket);
+        app.Map("/api/test-socket", TestSocket);
+        static async Task TestSocket(HttpContext ctx)
         {
             if (!ctx.WebSockets.IsWebSocketRequest) return;
             using var ws = await ctx.WebSockets.AcceptWebSocketAsync();
@@ -152,7 +173,7 @@ public sealed class BridgeGateTests : IAsyncLifetime
             using var signedOut = LocalAuth.CloseOnSessionEnd(ctx, ws, stop);
             try { while ((await ws.ReceiveAsync(new byte[16], stop.Token)).MessageType != System.Net.WebSockets.WebSocketMessageType.Close) { } }
             catch (Exception ex) when (ex is OperationCanceledException or System.Net.WebSockets.WebSocketException) { }
-        });
+        }
         await app.StartAsync();
         return app;
     }
@@ -810,5 +831,242 @@ public sealed class BridgeGateTests : IAsyncLifetime
         Assert.Contains("data: {\"seq\":1,\"text\":\"copied on the Mac\"}", lines);
         WriteConfig(wifiOn: true, wifiKey: WifiKey, clipboard: false);
         await reader.ReadToEndAsync(timeout.Token); // the switch must close the connection
+    }
+
+    // ---- a key per phone (S6) ----
+
+    private async Task<(HttpStatusCode Status, string Body)> WifiAs(HttpMethod method, string path, string? key, string? device = null,
+        string? model = null)
+    {
+        using var m = Message(method, Url("wifi", path), key);
+        if (device is not null) m.Headers.Add("X-PhoneBox-Device", device);
+        if (model is not null) m.Headers.Add("X-PhoneBox-Model", model);
+        if (method == HttpMethod.Post) m.Content = new ByteArrayContent([]);
+        using var res = await _http!.SendAsync(m);
+        return (res.StatusCode, await res.Content.ReadAsStringAsync());
+    }
+
+    /// <summary>Reads a cut-off stream to its end (an abort or a clean end); fails if it is still open after a few seconds.</summary>
+    private static async Task UntilCutOff(Stream body)
+    {
+        var buf = new byte[256];
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+        try { while (await body.ReadAsync(buf, timeout.Token) > 0) { } }
+        catch (Exception ex) when (ex is IOException or HttpRequestException) { } // cut off: as wanted
+        catch (OperationCanceledException) { Assert.Fail("the stream stayed open"); }
+    }
+
+    [Fact]
+    public async Task EachPhonesKeyWorksAndRevokingOneLeavesTheOthers()
+    {
+        var a = _phones.Issue("phoneA", "Pixel 8", "usb", PhoneKeys.Replace.None)!.Value;
+        var b = _phones.Issue("phoneB", "Galaxy Tab", "code", PhoneKeys.Replace.None)!.Value;
+        Assert.NotEqual(a.Key, b.Key);
+        Assert.Equal((HttpStatusCode.OK, "phoneA"), await WifiAs(HttpMethod.Get, "/api/state/device", a.Key, device: "x"));
+        Assert.Equal((HttpStatusCode.OK, "phoneB"), await WifiAs(HttpMethod.Get, "/api/state/device", b.Key, device: "x"));
+        Assert.Equal(HttpStatusCode.OK, await Post("wifi", a.Key, "from A"));
+
+        Assert.Equal(PhoneKeys.Revoked.Done, _phones.Revoke(a.Phone.Id));
+        // the revoked key is refused at once, everywhere on the Wi-Fi port; the other phone does not notice
+        Assert.Equal(HttpStatusCode.Forbidden, (await WifiAs(HttpMethod.Get, "/api/state/device", a.Key)).Status);
+        Assert.Equal(HttpStatusCode.Forbidden, await Post("wifi", a.Key, "from A again"));
+        Assert.Equal(HttpStatusCode.Forbidden, (await WifiAs(HttpMethod.Post, "/api/pair/upgrade", a.Key)).Status);
+        Assert.Equal((HttpStatusCode.OK, "phoneB"), await WifiAs(HttpMethod.Get, "/api/state/device", b.Key, device: "x"));
+        Assert.Equal(PhoneKeys.Revoked.NotFound, _phones.Revoke(a.Phone.Id));
+        // a phone's key opens neither the local port nor USB
+        Assert.Equal(HttpStatusCode.Unauthorized, (await Local(HttpMethod.Get, "/api/settings", WithHeader("Authorization", "Bearer " + b.Key))).Status);
+        Assert.Equal(HttpStatusCode.Unauthorized, await Post("usb", b.Key));
+    }
+
+    [Fact]
+    public async Task TheDeviceIdComesFromTheKeyNotFromTheRequest()
+    {
+        var a = _phones.Issue("phoneA", "Pixel 8", "usb", PhoneKeys.Replace.None)!.Value;
+        // a phone naming another phone's id is still itself: its pages and widget rights follow its key
+        Assert.Equal((HttpStatusCode.OK, "phoneA"), await WifiAs(HttpMethod.Get, "/api/state/device", a.Key, device: "phoneB"));
+        // a key cannot be made without a device id: the phone's pages and name are kept under it, never under a made-up one
+        Assert.Throws<ArgumentException>(() => _phones.Issue(null!, null, "code", PhoneKeys.Replace.None));
+        // the old shared key carries no record, so its id stays the one the phone sends (as before, during the move)
+        Assert.Equal((HttpStatusCode.OK, "legacy1"), await WifiAs(HttpMethod.Get, "/api/state/device", WifiKey, device: "legacy1"));
+        // and the use is noted for Settings
+        Assert.NotNull(_phones.All().Single(p => p.Id == a.Phone.Id).LastSeen);
+    }
+
+    [Fact]
+    public async Task ARequestThatNamesNoDeviceDoesNotOverwriteThePhonesEntry()
+    {
+        // the trackpad's WebSocket upgrade sends neither a device id nor a model
+        var a = _phones.Issue("trackpadPhone1", "Pixel 8", "usb", PhoneKeys.Replace.None)!.Value;
+        Assert.Equal((HttpStatusCode.OK, "trackpadPhone1"), await WifiAs(HttpMethod.Get, "/api/state/device", a.Key, device: "x", model: "Pixel 8"));
+        Assert.Equal("Pixel 8", PhoneRegistry.All().Single(p => p.Id == "trackpadPhone1").Model);
+        Assert.Equal((HttpStatusCode.OK, ""), await WifiAs(HttpMethod.Get, "/api/state/device", a.Key));
+        Assert.Equal("Pixel 8", PhoneRegistry.All().Single(p => p.Id == "trackpadPhone1").Model);
+    }
+
+    [Fact]
+    public async Task RevokingAKeyEndsThatPhonesOpenStreams()
+    {
+        var a = _phones.Issue("phoneA", "Pixel 8", "usb", PhoneKeys.Replace.None)!.Value;
+        var b = _phones.Issue("phoneB", "Pixel 9", "usb", PhoneKeys.Replace.None)!.Value;
+        // the live stream (which does not check its key again on its own) and the bridge stream (which does)
+        using var live = await _http!.SendAsync(Message(HttpMethod.Get, Url("wifi", "/api/stream/test"), a.Key), HttpCompletionOption.ResponseHeadersRead);
+        Assert.Equal(HttpStatusCode.OK, live.StatusCode);
+        using var other = await _http!.SendAsync(Message(HttpMethod.Get, Url("wifi", "/api/stream/test"), b.Key), HttpCompletionOption.ResponseHeadersRead);
+        Assert.Equal(HttpStatusCode.OK, other.StatusCode);
+        using var bridge = await OpenStream("wifi", a.Key);
+        await Opened(bridge);
+        await using var liveBody = await live.Content.ReadAsStreamAsync();
+        await using var otherBody = await other.Content.ReadAsStreamAsync();
+        Assert.True(await liveBody.ReadAsync(new byte[16]) > 0); // it is sending
+
+        Assert.Equal(PhoneKeys.Revoked.Done, _phones.Revoke(a.Phone.Id));
+        await UntilCutOff(liveBody);
+        await UntilCutOff(await bridge.Content.ReadAsStreamAsync()); // cut off by the gate, or ended by its own key check
+        // the other phone's stream goes on
+        using var stillThere = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        Assert.True(await otherBody.ReadAsync(new byte[64], stillThere.Token) > 0);
+    }
+
+    [Fact]
+    public async Task RevokingAKeyClosesThatPhonesWebSocket()
+    {
+        var a = _phones.Issue("phoneA", "Pixel 8", "usb", PhoneKeys.Replace.None)!.Value;
+        var thumbprint = _cert!.Thumbprint;
+        using var ws = new System.Net.WebSockets.ClientWebSocket();
+        ws.Options.SetRequestHeader("Authorization", "Bearer " + a.Key);
+        ws.Options.RemoteCertificateValidationCallback = (_, cert, _, _) => cert is not null && cert.GetCertHashString() == thumbprint;
+        await ws.ConnectAsync(new Uri($"wss://127.0.0.1:{_wifi}/api/trackpad/test"), CancellationToken.None);
+        Assert.Equal(PhoneKeys.Revoked.Done, _phones.Revoke(a.Phone.Id));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+        var result = await ws.ReceiveAsync(new byte[16], timeout.Token);
+        Assert.Equal(System.Net.WebSockets.WebSocketMessageType.Close, result.MessageType);
+    }
+
+    [Fact]
+    public async Task ThePhoneOnTheSharedKeyTradesItForAKeyOfItsOwn()
+    {
+        // a phone paired before this version: the shared key still works
+        Assert.Equal((HttpStatusCode.OK, "oldphone"), await WifiAs(HttpMethod.Get, "/api/state/device", WifiKey, device: "oldphone"));
+        var (status, body) = await WifiAs(HttpMethod.Post, "/api/pair/upgrade", WifiKey, device: "oldphone", model: "Pixel 6");
+        Assert.Equal(HttpStatusCode.OK, status);
+        using var doc = System.Text.Json.JsonDocument.Parse(body);
+        var own = doc.RootElement.GetProperty("token").GetString()!;
+        Assert.Equal("phone", doc.RootElement.GetProperty("key").GetString());
+        Assert.NotEqual(WifiKey, own);
+        Assert.Matches("^[A-Za-z0-9_-]{43}$", own); // 32 random bytes
+        // the new key works and is that phone
+        Assert.Equal((HttpStatusCode.OK, "oldphone"), await WifiAs(HttpMethod.Get, "/api/state/device", own, device: "somebody"));
+        var record = Assert.Single(_phones.All());
+        Assert.Equal(("oldphone", "Pixel 6", "upgrade"), (record.Device, record.Model, record.Via));
+        // once is enough: with its own key the answer is 409, so the app knows
+        Assert.Equal(HttpStatusCode.Conflict, (await WifiAs(HttpMethod.Post, "/api/pair/upgrade", own)).Status);
+        // nobody else gets a key this way: no key, the webhook key, a USB key
+        Assert.Equal(HttpStatusCode.Forbidden, (await WifiAs(HttpMethod.Post, "/api/pair/upgrade", null)).Status);
+        Assert.Equal(HttpStatusCode.Forbidden, (await WifiAs(HttpMethod.Post, "/api/pair/upgrade", WebhookKey)).Status);
+        using (var m = Message(HttpMethod.Post, Url("usb", "/api/pair/upgrade"), UsbKey))
+        {
+            m.Content = new ByteArrayContent([]);
+            using var res = await _http!.SendAsync(m);
+            Assert.Equal(HttpStatusCode.Forbidden, res.StatusCode);
+        }
+        Assert.Single(_phones.All());
+    }
+
+    [Fact]
+    public async Task AnUpgradeAskedAgainBeforeItsKeyWasUsedLeavesOneKey()
+    {
+        // the first answer was lost on the way: the app asks again later
+        Assert.Equal(HttpStatusCode.OK, (await WifiAs(HttpMethod.Post, "/api/pair/upgrade", WifiKey, device: "oldphone")).Status);
+        var (_, body) = await WifiAs(HttpMethod.Post, "/api/pair/upgrade", WifiKey, device: "oldphone");
+        var own = System.Text.Json.JsonDocument.Parse(body).RootElement.GetProperty("token").GetString()!;
+        Assert.Single(_phones.All());
+        // once used, the phone gets no other key this way (it would be a second lasting key under its name), and the one
+        // it uses stays
+        Assert.Equal(HttpStatusCode.OK, (await WifiAs(HttpMethod.Get, "/api/state/device", own)).Status);
+        Assert.Equal(HttpStatusCode.Conflict, (await WifiAs(HttpMethod.Post, "/api/pair/upgrade", WifiKey, device: "oldphone")).Status);
+        Assert.Single(_phones.All());
+        Assert.Equal(HttpStatusCode.OK, (await WifiAs(HttpMethod.Get, "/api/state/device", own)).Status);
+    }
+
+    [Fact]
+    public async Task TheSharedKeyCannotMintKeysWithoutLimit()
+    {
+        // no device id: nothing to bind the key to
+        Assert.Equal(HttpStatusCode.BadRequest, (await WifiAs(HttpMethod.Post, "/api/pair/upgrade", WifiKey)).Status);
+        Assert.Equal(HttpStatusCode.BadRequest, (await WifiAs(HttpMethod.Post, "/api/pair/upgrade", WifiKey, device: "x-y")).Status);
+        // a device that uses a key it got over USB or by QR code gets no second one this way
+        var usbPhone = _phones.Issue("usbphone", null, "usb", PhoneKeys.Replace.None)!.Value;
+        Assert.Equal(HttpStatusCode.OK, (await WifiAs(HttpMethod.Get, "/api/state/device", usbPhone.Key)).Status);
+        Assert.Equal(HttpStatusCode.Conflict, (await WifiAs(HttpMethod.Post, "/api/pair/upgrade", WifiKey, device: "usbphone")).Status);
+        // traded keys have a limit of their own, below the one for all phones
+        for (var i = 0; i < PhoneKeys.MaxUpgradeKeys; i++)
+            Assert.Equal(HttpStatusCode.OK, (await WifiAs(HttpMethod.Post, "/api/pair/upgrade", WifiKey, device: "minted" + i)).Status);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, (await WifiAs(HttpMethod.Post, "/api/pair/upgrade", WifiKey, device: "minted99")).Status);
+        Assert.Equal(PhoneKeys.MaxUpgradeKeys, _phones.All().Count(p => p.Via == "upgrade"));
+        // and pairing over USB still has room
+        Assert.NotNull(_phones.Issue("another", null, "usb", PhoneKeys.Replace.None));
+        // turning the shared key off revokes the traded keys never used; a traded key in use stays (Settings lists it)
+        var (_, body) = await WifiAs(HttpMethod.Post, "/api/pair/upgrade", WifiKey, device: "minted3"); // replaces its unused one
+        var used = System.Text.Json.JsonDocument.Parse(body).RootElement.GetProperty("token").GetString()!;
+        Assert.Equal(HttpStatusCode.OK, (await WifiAs(HttpMethod.Get, "/api/state/device", used)).Status);
+        WriteConfig(wifiOn: true, wifiKey: WifiKey, clipboard: true, acceptSharedKey: false);
+        _phones.SettingsSaved(_store.Get().Lan);
+        Assert.Equal(["minted3"], _phones.All().Where(p => p.Via == "upgrade").Select(p => p.Device));
+        Assert.Equal(HttpStatusCode.OK, (await WifiAs(HttpMethod.Get, "/api/state/device", used)).Status);
+    }
+
+    [Fact]
+    public async Task TurningTheSharedKeyOffRefusesItAndEndsWhatItHasOpen()
+    {
+        var a = _phones.Issue("phoneA", "Pixel 8", "usb", PhoneKeys.Replace.None)!.Value;
+        using var live = await _http!.SendAsync(Message(HttpMethod.Get, Url("wifi", "/api/stream/test"), WifiKey), HttpCompletionOption.ResponseHeadersRead);
+        Assert.Equal(HttpStatusCode.OK, live.StatusCode);
+        await using var body = await live.Content.ReadAsStreamAsync();
+        Assert.True(await body.ReadAsync(new byte[16]) > 0);
+
+        WriteConfig(wifiOn: true, wifiKey: WifiKey, clipboard: true, acceptSharedKey: false);
+        _phones.SettingsSaved(_store.Get().Lan); // as the settings save does
+        await UntilCutOff(body);
+        Assert.Equal(HttpStatusCode.Forbidden, (await WifiAs(HttpMethod.Get, "/api/state/device", WifiKey)).Status);
+        Assert.Equal(HttpStatusCode.Forbidden, (await WifiAs(HttpMethod.Post, "/api/pair/upgrade", WifiKey)).Status);
+        // phones with their own key carry on
+        Assert.Equal((HttpStatusCode.OK, "phoneA"), await WifiAs(HttpMethod.Get, "/api/state/device", a.Key, device: "x"));
+    }
+
+    [Fact]
+    public async Task ANewSharedKeyUnpairsEveryPhone()
+    {
+        var a = _phones.Issue("phoneA", "Pixel 8", "usb", PhoneKeys.Replace.None)!.Value;
+        Assert.Equal(HttpStatusCode.OK, (await WifiAs(HttpMethod.Get, "/api/state/device", a.Key)).Status);
+        // "New key (unpair phones)", saved
+        WriteConfig(wifiOn: true, wifiKey: "a-new-key-0123456789abcdef0123456789abcd", clipboard: true);
+        _phones.SettingsSaved(_store.Get().Lan);
+        Assert.Equal(HttpStatusCode.Forbidden, (await WifiAs(HttpMethod.Get, "/api/state/device", a.Key)).Status);
+        Assert.Empty(_phones.All());
+    }
+
+    [Fact]
+    public async Task NoPhoneKeyIsStoredInPlainText()
+    {
+        var a = _phones.Issue("phoneA", "Pixel 8", "usb", PhoneKeys.Replace.None)!.Value;
+        var b = _phones.Issue("phoneB", "Pixel 9", "code", PhoneKeys.Replace.None)!.Value;
+        Assert.Equal(HttpStatusCode.OK, (await WifiAs(HttpMethod.Get, "/api/state/device", a.Key)).Status); // writes "last seen"
+        var files = Directory.GetFiles(_root, "*", SearchOption.AllDirectories).Where(f => !f.EndsWith(".pfx", StringComparison.Ordinal)).ToList();
+        Assert.Contains(files, f => Path.GetFileName(f) == PhoneKeys.FileName);
+        foreach (var file in files)
+        {
+            var text = File.ReadAllText(file);
+            Assert.DoesNotContain(a.Key, text);
+            Assert.DoesNotContain(b.Key, text);
+        }
+        var stored = File.ReadAllText(Path.Combine(_root, PhoneKeys.FileName));
+        Assert.Contains(PhoneKeys.HashOf(a.Key), stored);
+        if (!OperatingSystem.IsWindows())
+            Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(Path.Combine(_root, PhoneKeys.FileName)));
+        // what is stored is enough: the agent knows both phones again after a restart
+        var restarted = new PhoneKeys(_root);
+        Assert.Equal(a.Phone.Id, restarted.FindKey(a.Key)?.Id);
+        Assert.Equal("phoneB", restarted.FindKey(b.Key)?.Device);
+        Assert.NotNull(restarted.FindKey(a.Key)?.LastSeen);
     }
 }

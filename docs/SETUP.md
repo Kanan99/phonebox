@@ -333,10 +333,27 @@ Then pair the phone in one of two ways:
   USB fallback when Wi-Fi drops, and app updates are installed from the release page instead of over USB.
 - **Over USB:** plug the phone in once.
 
-Either way the phone gets the PC's addresses, a secret key and the fingerprint of the agent's self-signed TLS
-certificate, and trusts only that certificate. With USB, when the cable is unplugged it switches to
+Either way the phone gets the PC's addresses, a secret key of its own and the fingerprint of the agent's self-signed
+TLS certificate, and trusts only that certificate. With USB, when the cable is unplugged it switches to
 `https://<pc>:8766` automatically and back to USB when it is plugged in again; the status line shows which one it
 uses.
+
+Each phone has its own key, so one phone can be cut off without unpairing the others. **Phones with their own Wi-Fi
+key** under **Wi-Fi & Tailscale** lists them (name or model, when and how it was paired, when it was last used);
+**Revoke** stops a lost or sold phone at once and ends what it has open, and the others carry on. The agent stores only
+a hash of each key, in `phones.json` next to `config.json`. A phone plugged in over USB pairs again on its own within a
+minute (the USB connection proves it is that phone), so unplug it before revoking it, and keep it unplugged. If
+`phones.json` cannot be written, Settings says so: the revoke holds until PhoneBox restarts. **New key (unpair phones)**
+unpairs every phone.
+
+Phones paired before this version share one key. An updated PhoneBox app trades it for a key of its own the next time
+it connects (over Wi-Fi, or over USB), without pairing again; with an older agent it keeps the shared key and asks again
+a day later. **Accept the old shared key** keeps that key working for the phones that have not moved yet, and the note
+below it says when it was last used. Turn it off once that has been a while: a phone still on it has to pair again, and
+an older app has to be updated before it can pair. Keys already traded for the shared key stay when you turn it off
+(those never used are revoked with it); anyone who held a copy of the shared key could have traded it too, so look at
+the list and revoke what you do not know. The iOS app still pairs with the shared key while the switch is on (its USB
+cable link checks the computer with that key), so leave it on while you use an iPhone.
 
 - The phone and the PC need to be on the same network. If they are not (separate Wi-Fi networks, another
   building…), install [Tailscale](https://tailscale.com) on both: the agent offers its Tailscale address too.
