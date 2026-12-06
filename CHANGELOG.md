@@ -52,6 +52,9 @@
   weather city) and a filter over names and values. The six old section addresses, the landing page and the single
   Save are unchanged, and a save or a language change keeps your place (#967, #996,
   [Pacoaldev](https://github.com/Pacoaldev)).
+- Security: CI checks the committed Gradle wrapper jar against Gradle's published checksums before any `./gradlew`
+  runs (the debug build and the release APK job, which holds the signing key), and the wrapper now refuses a Gradle
+  8.11.1 download whose SHA-256 does not match (`distributionSha256Sum`), in CI and in `scripts/install.sh` alike.
 
 ## 0.10.4 — 2026-11-30
 
