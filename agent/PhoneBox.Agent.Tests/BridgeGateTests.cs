@@ -125,6 +125,8 @@ public sealed class BridgeGateTests : IAsyncLifetime
         app.MapPost("/api/notify", () => Results.Text("notified"));
         app.MapPost("/api/goto/{page}", (string page) => Results.Text("went to " + page));
         app.MapPost("/api/refresh", () => Results.Text("refreshed"));
+        // a pairing claim with a wrong code, as the real endpoint answers it
+        app.MapPost("/api/pair/claim", () => Results.StatusCode(StatusCodes.Status403Forbidden));
         app.MapMethods("/api/wallpaper", ["GET", "POST"], () => Results.Text("picture"));
         app.MapGet("/api/wallpaper/x", () => Results.Text("other"));
         app.MapGet("/api/wallpaperx", () => Results.Text("other"));
@@ -460,6 +462,47 @@ public sealed class BridgeGateTests : IAsyncLifetime
             ? (await Wifi(HttpMethod.Post, path, WifiKey)).Status
             : (await Local(HttpMethod.Post, path, WithHeader(LocalAuth.Header, LocalKey), new StringContent("1"))).Status;
         Assert.Equal(HttpStatusCode.OK, allowed);
+    }
+
+    // ---- pairing claims (S5) ----
+
+    private async Task<HttpStatusCode> Claim(HttpClient http)
+    {
+        using var m = new HttpRequestMessage(HttpMethod.Post, Url("wifi", "/api/pair/claim"))
+        {
+            Content = new StringContent("{\"code\":\"wrong\"}", Encoding.UTF8, "application/json"),
+        };
+        using var res = await http.SendAsync(m);
+        return res.StatusCode;
+    }
+
+    [Fact]
+    public async Task PairingClaimsFromOneAddressAreLimited()
+    {
+        for (var i = 0; i < PairingClaimLimiter.PerMinute; i++) Assert.Equal(HttpStatusCode.Forbidden, await Claim(_http!));
+        for (var i = 0; i < 5; i++) Assert.Equal(HttpStatusCode.TooManyRequests, await Claim(_http!));
+        // the limit is the claim's alone: the phone's key still works from the same address
+        Assert.Equal(HttpStatusCode.OK, await Post("wifi", WifiKey, "still paired"));
+        // another address is not held up (Linux answers on all of 127.0.0.0/8; elsewhere 127.0.0.2 may not exist)
+        if (!OperatingSystem.IsLinux()) return;
+        var thumbprint = _cert!.Thumbprint;
+        using var other = new HttpClient(new SocketsHttpHandler
+        {
+            UseProxy = false,
+            SslOptions = { RemoteCertificateValidationCallback = (_, cert, _, _) => cert is not null && cert.GetCertHashString() == thumbprint },
+            ConnectCallback = async (context, ct) =>
+            {
+                var socket = new System.Net.Sockets.Socket(System.Net.Sockets.AddressFamily.InterNetwork, System.Net.Sockets.SocketType.Stream,System.Net.Sockets.ProtocolType.Tcp);
+                try
+                {
+                    socket.Bind(new IPEndPoint(IPAddress.Parse("127.0.0.2"), 0));
+                    await socket.ConnectAsync(context.DnsEndPoint, ct);
+                    return new System.Net.Sockets.NetworkStream(socket, ownsSocket: true);
+                }
+                catch { socket.Dispose(); throw; }
+            },
+        }) { Timeout = TimeSpan.FromSeconds(20) };
+        Assert.Equal(HttpStatusCode.Forbidden, await Claim(other));
     }
 
     [Fact]

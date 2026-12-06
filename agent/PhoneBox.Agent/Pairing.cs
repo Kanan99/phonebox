@@ -13,13 +13,13 @@ namespace PhoneBox.Agent;
 public sealed class PairingCodes
 {
     public const long LifetimeMs = 5 * 60_000;
-    /// <summary>Wrong codes before the current one is dropped (a code has 128 random bits; this only stops noise).</summary>
-    public const int MaxFailures = 10;
 
+    // A wrong code does not end the pairing. Earlier builds dropped the code after 10 wrong ones, which let anyone on the
+    // Wi-Fi (the claim needs no key) stop every pairing with 10 requests. The code is not guessable anyway: 128 random
+    // bits, five minutes, one use, compared in fixed time; guessing is slowed down per address (PairingClaimLimiter).
     private readonly Lock _lock = new();
     private byte[]? _code;
     private long _expiresAt;
-    private int _failures;
     private long _claims;
     private long _attempt; // numbers each Start, so a late cancel from an old dialog cannot end a newer pairing
 
@@ -35,7 +35,6 @@ public sealed class PairingCodes
         {
             _code = Encoding.UTF8.GetBytes(code);
             _expiresAt = nowMs + LifetimeMs;
-            _failures = 0;
             return (code, _expiresAt, ++_attempt);
         }
     }
@@ -43,18 +42,17 @@ public sealed class PairingCodes
     /// <summary>Ends a pairing when its dialog closes; a newer pairing (another attempt) is left alone.</summary>
     public void Cancel(long attempt) { lock (_lock) if (attempt == _attempt) _code = null; }
 
-    /// <summary>True once for the current, unexpired code; a used, expired or wrong code returns false.</summary>
+    /// <summary>
+    /// True once for the current, unexpired code; a used, expired or wrong code returns false. A wrong code leaves the
+    /// current one working (see the note on the fields).
+    /// </summary>
     public bool Claim(string? code, long nowMs)
     {
         lock (_lock)
         {
             if (_code is null || string.IsNullOrEmpty(code)) return false;
             if (nowMs > _expiresAt) { _code = null; return false; }
-            if (!CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(code), _code))
-            {
-                if (++_failures >= MaxFailures) _code = null;
-                return false;
-            }
+            if (!CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(code), _code)) return false;
             _code = null; // one phone per code
             Interlocked.Increment(ref _claims);
             return true;
@@ -101,5 +99,60 @@ public sealed class PairingCodes
         using var generator = new QRCodeGenerator();
         using var data = generator.CreateQrCode(text, QRCodeGenerator.ECCLevel.M);
         return new SvgQRCode(data).GetGraphic(8, "#000000", "#ffffff", drawQuietZones: true);
+    }
+}
+
+/// <summary>
+/// At most <see cref="PerMinute"/> pairing claims a minute from one address: the claim needs no key, so anyone on the
+/// Wi-Fi can send it, and this keeps a flood of guesses from costing the agent more than a 429. It is not what protects
+/// the code (128 random bits do), so it counts per whole address, never per network: an IPv6 /64 or a NAT shared with the
+/// phone would let a neighbour use up the phone's allowance and block the pairing again. Memory is bounded: at most
+/// <see cref="MaxAddresses"/> addresses are tracked, and when that is full the quietest one is forgotten (it can then
+/// claim a little sooner, which costs nothing, while the phone's own address is never blocked by anyone else's).
+/// </summary>
+public sealed class PairingClaimLimiter(Func<long>? nowMs = null)
+{
+    public const int PerMinute = 5;
+    public const long WindowMs = 60_000;
+    public const int MaxAddresses = 1024;
+
+    private readonly Func<long> _now = nowMs ?? (() => Environment.TickCount64);
+    private readonly Lock _lock = new();
+    // address -> the times of its claims let through in the last minute (at most PerMinute)
+    private readonly Dictionary<string, Queue<long>> _recent = new(StringComparer.Ordinal);
+
+    /// <summary>How many addresses are tracked now (tests check the bound).</summary>
+    internal int Tracked { get { lock (_lock) return _recent.Count; } }
+
+    /// <summary>True when a claim from <paramref name="address"/> may go on (and counts it); false: answer 429.</summary>
+    public bool Allow(System.Net.IPAddress? address)
+    {
+        // an IPv4 phone may arrive as ::ffff:a.b.c.d on a dual-stack socket: one address, one allowance
+        var key = address is null ? "" : (address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address).ToString();
+        var now = _now();
+        lock (_lock)
+        {
+            if (!_recent.TryGetValue(key, out var times))
+            {
+                if (_recent.Count >= MaxAddresses) MakeRoom(now);
+                _recent[key] = times = new Queue<long>(PerMinute);
+            }
+            while (times.Count > 0 && now - times.Peek() >= WindowMs) times.Dequeue();
+            // a refused claim is not counted: an address that keeps hammering gets in again a minute after its last
+            // accepted claim, not never
+            if (times.Count >= PerMinute) return false;
+            times.Enqueue(now);
+            return true;
+        }
+    }
+
+    // full: drop the addresses whose claims are all older than a minute; if none, the one that claimed longest ago
+    private void MakeRoom(long now)
+    {
+        foreach (var (key, times) in _recent.ToList())
+            if (times.Count == 0 || now - times.Last() >= WindowMs) _recent.Remove(key);
+        if (_recent.Count < MaxAddresses) return;
+        var quietest = _recent.MinBy(x => x.Value.Count == 0 ? long.MinValue : x.Value.Last()).Key;
+        _recent.Remove(quietest);
     }
 }

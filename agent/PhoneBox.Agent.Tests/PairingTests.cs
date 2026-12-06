@@ -46,16 +46,54 @@ public sealed class PairingTests
         Assert.True(codes.Claim(second, Now));
     }
 
+    // Anyone on the Wi-Fi can send claims without a key: wrong ones must not end the pairing (S5). Earlier builds
+    // dropped the code after 10, so 10 requests blocked every QR-code pairing.
     [Fact]
-    public void TooManyWrongCodesDropTheCurrentOne()
+    public void WrongCodesDoNotEndThePairing()
     {
         var codes = new PairingCodes();
         var (code, _, _) = codes.Start(Now);
         Assert.False(codes.Claim(null, Now));
         Assert.False(codes.Claim("", Now));
-        for (var i = 0; i < PairingCodes.MaxFailures; i++) Assert.False(codes.Claim("wrong" + i, Now));
-        Assert.False(codes.Claim(code, Now));
+        for (var i = 0; i < 50; i++) Assert.False(codes.Claim("wrong" + i, Now + i));
         Assert.Equal(0, codes.Claims);
+        Assert.True(codes.Claim(code, Now + 1000));
+        Assert.Equal(1, codes.Claims);
+        Assert.False(codes.Claim(code, Now + 2000)); // still once
+    }
+
+    [Fact]
+    public void ClaimsAreLimitedPerAddress()
+    {
+        var now = 0L;
+        var limiter = new PairingClaimLimiter(() => now);
+        var noisy = System.Net.IPAddress.Parse("192.168.1.66");
+        var phone = System.Net.IPAddress.Parse("192.168.1.23");
+        for (var i = 0; i < PairingClaimLimiter.PerMinute; i++) Assert.True(limiter.Allow(noisy));
+        for (var i = 0; i < 50; i++) Assert.False(limiter.Allow(noisy));
+        // another address still gets in; the noisy one stays refused when it comes as an IPv4-mapped IPv6 address
+        Assert.True(limiter.Allow(phone));
+        Assert.False(limiter.Allow(noisy.MapToIPv6()));
+        // a minute after its first claims, the noisy one may try again (refused ones did not extend its wait)
+        now = PairingClaimLimiter.WindowMs;
+        Assert.True(limiter.Allow(noisy));
+    }
+
+    [Fact]
+    public void TheClaimLimiterKeepsABoundedNumberOfAddresses()
+    {
+        var now = 0L;
+        var limiter = new PairingClaimLimiter(() => now);
+        var phone = System.Net.IPAddress.Parse("fd00::1");
+        Assert.True(limiter.Allow(phone));
+        // a neighbour with a whole IPv6 /64 cannot block the phone's address, nor grow the table without bound
+        for (var i = 0; i < 3 * PairingClaimLimiter.MaxAddresses; i++)
+        {
+            now++;
+            limiter.Allow(System.Net.IPAddress.Parse($"fd00::{i + 2:x}"));
+        }
+        Assert.True(limiter.Tracked <= PairingClaimLimiter.MaxAddresses);
+        Assert.True(limiter.Allow(phone));
     }
 
     [Fact]

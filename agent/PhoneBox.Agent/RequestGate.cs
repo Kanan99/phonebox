@@ -61,6 +61,9 @@ internal sealed class RequestGate(int localPort, string[] sameOrigins, UsbLink u
         return false;
     }
 
+    /// <summary>Limits keyless pairing claims over Wi-Fi per address (see <see cref="PairingClaimLimiter"/>).</summary>
+    internal PairingClaimLimiter ClaimLimiter { get; init; } = new();
+
     /// <summary>
     /// A request let in with the webhook key (on Wi-Fi or the local port) that writes a key MQTT owns: answered here with
     /// 403 and the reason, so the sender sees why (see <see cref="Lan.WebhookWriteRefusal"/>).
@@ -106,7 +109,18 @@ internal sealed class RequestGate(int localPort, string[] sameOrigins, UsbLink u
                 if (access == Lan.LanAccess.Webhook && await RefusedWebhookWriteAsync(ctx)) return;
                 // pairing claims and webhooks must not touch phone registry, app version or "phone connected" updates
                 if (access == Lan.LanAccess.PairingClaim)
+                {
+                    // keyless, so anyone on the Wi-Fi can send it: a few a minute per address, then 429 (a wrong code no
+                    // longer ends the pairing, see PairingCodes, so this is what keeps guessing slow)
+                    if (!ClaimLimiter.Allow(ctx.Connection.RemoteIpAddress))
+                    {
+                        ctx.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+                        ctx.Response.Headers.RetryAfter = "60";
+                        ctx.Response.Headers.CacheControl = "no-store";
+                        return;
+                    }
                     ctx.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpMaxRequestBodySizeFeature>()!.MaxRequestBodySize = 1024;
+                }
                 ctx.Response.Headers.CacheControl = "no-store";
                 await next();
                 return;

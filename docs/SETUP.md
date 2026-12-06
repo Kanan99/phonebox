@@ -328,6 +328,7 @@ Then pair the phone in one of two ways:
   that pairs. Scan the second with the phone's camera, open the link and tap **Open in PhoneBox**; the phone asks you
   to confirm a code that the window also shows. No developer options, USB debugging or adb needed. The QR code holds
   the PC's addresses, its certificate fingerprint and a one-time code (5 minutes, single use), never the key itself.
+  Wrong codes sent by others on the network do not cancel the pairing; each address may try 5 times a minute.
   A phone paired this way only uses Wi-Fi: plugging it into the PC does not wake it or open the panel, there is no
   USB fallback when Wi-Fi drops, and app updates are installed from the release page instead of over USB.
 - **Over USB:** plug the phone in once.

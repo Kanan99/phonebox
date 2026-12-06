@@ -10,6 +10,10 @@
   The pairing and switch buttons ignore taps through another app's window drawn on top and work only half a second
   after the dialog appears, and the computer name from the link loses invisible and right-to-left override characters
   that could disguise it.
+- Security: wrong pairing codes no longer cancel pairing. Anyone on the Wi-Fi could block **Pair a phone over Wi-Fi**
+  by sending 10 wrong codes to `POST /api/pair/claim`, which needs no key, as the agent then dropped the code. A wrong
+  code now leaves the pairing open (the code has 128 random bits, lasts 5 minutes, works once and is compared in fixed
+  time), and each address may send 5 claims a minute; more answer 429, without holding up the phone's own address.
 - Security: the webhook key can only send. It opens `POST`/`PUT /api/push/<key>`, `POST /api/notify`,
   `POST /api/goto/…` and `POST /api/refresh`, on Wi-Fi and on `127.0.0.1` alike. It used to read every pushed value,
   MQTT sensor readings included, and overwrite or delete any key, though it travels in URLs (`?token=`) and sits in
