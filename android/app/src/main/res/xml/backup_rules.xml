@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 11 and older (Auto Backup, adb backup). allowBackup="false" already keeps everything on the phone; these
+     rules are the second lock, should backup ever be turned back on: the paired computers' Wi-Fi keys (pairing.xml), the
+     USB key (usb.xml) and the bridge's app list (bridge.xml) must never leave the phone, so nothing is included at all.
+     data_extraction_rules.xml does the same for Android 12 and later. -->
+<full-backup-content>
+    <exclude domain="root" path="." />
+    <exclude domain="file" path="." />
+    <exclude domain="database" path="." />
+    <exclude domain="sharedpref" path="." />
+    <exclude domain="external" path="." />
+    <exclude domain="device_root" path="." />
+    <exclude domain="device_file" path="." />
+    <exclude domain="device_database" path="." />
+    <exclude domain="device_sharedpref" path="." />
+</full-backup-content>

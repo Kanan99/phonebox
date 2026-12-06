@@ -50,4 +50,7 @@
     <string name="bridge_last_off">最近一条通知：Mac 的通知开关已关闭</string>
     <string name="bridge_last_failed">最近一条通知未能送达 Mac；它会保留两分钟</string>
     <string name="bridge_access_idle">已允许通知访问，但 Android 尚未启动监听服务。请再次打开此屏幕，或检查 PhoneBox 的电池设置。</string>
+    <string name="pair_switch_message">PhoneBox 仍在使用 %1$s。现在切换到 %2$s 吗？你也可以稍后在页面概览中切换。</string>
+    <string name="pair_switch">切换</string>
+    <string name="pair_not_now">以后再说</string>
 </resources>

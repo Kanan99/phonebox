@@ -528,12 +528,27 @@ class MainActivity : Activity(), SensorEventListener {
             .setOnDismissListener { hideSystemUi() }
             .show()
             .pairingButtons(context)
+            .guardPositive()
     }
 
     /** Dialog buttons as written: the default all-caps follows the phone's language ("PAİR" on a Turkish phone). */
     private fun AlertDialog.pairingButtons(context: Context): AlertDialog = apply {
         window?.decorView?.layoutDirection = context.resources.configuration.layoutDirection
         listOf(AlertDialog.BUTTON_POSITIVE, AlertDialog.BUTTON_NEGATIVE).forEach { getButton(it)?.isAllCaps = false }
+    }
+
+    /**
+     * For a dialog that a link from anyone can open and whose positive button pairs or switches computers (where the
+     * phone's notifications and clipboard go), as in SendToMacActivity: a tap that reaches it through another app's
+     * window drawn on top does not count (tapjacking), and neither does one that lands as the dialog appears (a finger
+     * already on its way to something else, or a link opened just before the tap).
+     */
+    private fun AlertDialog.guardPositive(): AlertDialog = apply {
+        window?.decorView?.filterTouchesWhenObscured = true
+        getButton(AlertDialog.BUTTON_POSITIVE)?.let { button ->
+            button.isEnabled = false
+            button.postDelayed({ button.isEnabled = true }, BridgeClip.CONFIRM_DELAY_MS)
+        }
     }
 
     /**
@@ -615,7 +630,22 @@ class MainActivity : Activity(), SensorEventListener {
             val problem = link.claim(pairing)
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread // the pairing is stored; there is no window to show it in
-                if (problem == null) {
+                val inUse = link.activePc()
+                if (problem == null && inUse != null && inUse.id != pairing.fingerprint.lowercase()) {
+                    // another computer stays in use (AgentLink.afterPairing): offer the switch here, one tap away; the
+                    // page overview offers it too
+                    AlertDialog.Builder(this)
+                        .setTitle(context.getString(R.string.pair_done, pairing.pc))
+                        .setMessage(context.getString(R.string.pair_switch_message, inUse.name.ifBlank { "PC" }, pairing.pc))
+                        .setPositiveButton(context.getString(R.string.pair_switch)) { _, _ ->
+                            Thread { switchComputer(pairing.fingerprint.lowercase()) }.start()
+                        }
+                        .setNegativeButton(context.getString(R.string.pair_not_now), null)
+                        .setOnDismissListener { hideSystemUi() }
+                        .show()
+                        .pairingButtons(context)
+                        .guardPositive()
+                } else if (problem == null) {
                     Toast.makeText(context, context.getString(R.string.pair_done, pairing.pc), Toast.LENGTH_LONG).show()
                     stream.stop(); if (resumed) stream.start(); if (hasWeb) web.reload()
                 } else {
@@ -624,6 +654,27 @@ class MainActivity : Activity(), SensorEventListener {
                 }
             }
         }.start()
+    }
+
+    /**
+     * Makes another paired computer the one used over Wi-Fi and reloads the panel from it: the page overview's computer
+     * buttons, and the offer after pairing another computer. Not on the main thread (it closes the trackpad socket).
+     */
+    private fun switchComputer(id: String) {
+        if (!PhoneNotificationListener.changeComputer { link.select(id) }) return
+        bridgeFollowsComputer()
+        runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            stream.stop(); if (resumed) stream.start(); if (hasWeb) web.reload()
+        }
+    }
+
+    /**
+     * The phone bridge keeps links of its own (the clipboard service's stream, the notification listener's cached Mac
+     * switch): they would stay with the old computer, even a forgotten one, until the service restarted.
+     */
+    private fun bridgeFollowsComputer() {
+        ClipboardService.sync(applicationContext) // restarts the stream with a new link when the clipboard switch is on
     }
 
     /**
@@ -1150,12 +1201,7 @@ class MainActivity : Activity(), SensorEventListener {
         /** Switches to another paired computer and reloads the panel from it. */
         @JavascriptInterface
         fun selectPc(key: String, id: String) {
-            if (!ok(key) || !PhoneNotificationListener.changeComputer { link.select(id) }) return
-            bridgeFollowsComputer()
-            runOnUiThread {
-                if (isFinishing || isDestroyed) return@runOnUiThread
-                stream.stop(); if (resumed) stream.start(); if (hasWeb) web.reload()
-            }
+            if (ok(key)) switchComputer(id)
         }
 
         @JavascriptInterface
@@ -1163,14 +1209,6 @@ class MainActivity : Activity(), SensorEventListener {
             if (!ok(key)) return
             PhoneNotificationListener.changeComputer { link.forget(id); true }
             bridgeFollowsComputer()
-        }
-
-        /**
-         * The phone bridge keeps links of its own (the clipboard service's stream, the notification listener's cached Mac
-         * switch): they would stay with the old computer, even a forgotten one, until the service restarted.
-         */
-        private fun bridgeFollowsComputer() {
-            ClipboardService.sync(applicationContext) // restarts the stream with a new link when the clipboard switch is on
         }
 
         /** True when the Wake button can work: the active computer's MACs are known and the phone is on a local network. */

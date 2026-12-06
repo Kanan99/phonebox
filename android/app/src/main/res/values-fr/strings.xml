@@ -50,4 +50,7 @@
     <string name="bridge_last_off">Dernière notification : l\'interrupteur des notifications du Mac est désactivé</string>
     <string name="bridge_last_failed">La dernière notification n\'a pas atteint le Mac ; elle est conservée deux minutes</string>
     <string name="bridge_access_idle">L\'accès aux notifications est autorisé, mais Android n\'a pas encore démarré l\'écouteur. Rouvrez cet écran ou vérifiez le réglage de batterie de PhoneBox.</string>
+    <string name="pair_switch_message">PhoneBox continue d’utiliser %1$s. Passer à %2$s maintenant ? Vous pourrez aussi changer plus tard dans l’aperçu des pages.</string>
+    <string name="pair_switch">Changer</string>
+    <string name="pair_not_now">Plus tard</string>
 </resources>

@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Security: the Android app's data is no longer backed up or copied to a new phone (adb backup, Google backup and
+  device-to-device transfer are all off), since its preferences hold the paired computers' Wi-Fi keys and the USB key;
+  a new phone pairs again. A pairing link (QR code, `phonebox://pair`) can come from anyone, so it no longer takes
+  over the computer in use: a further computer is added to the list and the phone asks whether to switch to it (or
+  switch later in the page overview); notifications and the clipboard keep going to the computer in use until then.
+  The pairing and switch buttons ignore taps through another app's window drawn on top and work only half a second
+  after the dialog appears, and the computer name from the link loses invisible and right-to-left override characters
+  that could disguise it.
 - Security: the local port (`127.0.0.1:8765`) now needs a key. Any program on the computer could use it, including
   another user's on a shared computer, a sandboxed app or a container on the host network, and read every secret in
   the settings, change them, run shortcut commands and answer coding-agent prompts. The agent keeps a random key in

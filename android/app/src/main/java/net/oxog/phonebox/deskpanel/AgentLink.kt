@@ -891,16 +891,38 @@ class AgentLink(private val context: Context) {
                 val code = q["c"]?.takeIf { CODE.matches(it) } ?: return null
                 val hosts = q["h"].orEmpty().split(',').map { it.trim() }.filter { isLocalAddress(it) }.take(8)
                 if (hosts.isEmpty()) return null
-                val pc = q["pc"].orEmpty().filter { it >= ' ' }.take(64).ifBlank { "your computer" }
-                return PairLink(pc, fp, port, hosts, code)
+                return PairLink(displayName(q["pc"]), fp, port, hosts, code)
+            }
+
+            /**
+             * The computer's name from a link, as the confirmation shows it. Anyone can make a pairing link, so the name
+             * is the sender's text: control characters, line breaks and Unicode format characters (bidi overrides and
+             * isolates, zero-width characters) are dropped, which would otherwise let it reorder or hide part of the
+             * dialog's text, or look like the name of a computer the owner knows. At most 64 characters, never a
+             * surrogate pair cut in half.
+             */
+            internal fun displayName(raw: String?): String {
+                val out = StringBuilder()
+                var i = 0
+                val s = raw.orEmpty()
+                while (i < s.length) {
+                    val cp = s.codePointAt(i)
+                    i += Character.charCount(cp)
+                    val type = Character.getType(cp)
+                    if (type == Character.FORMAT.toInt() || type == Character.CONTROL.toInt() || type == Character.SURROGATE.toInt() ||
+                        type == Character.LINE_SEPARATOR.toInt() || type == Character.PARAGRAPH_SEPARATOR.toInt()) continue
+                    if (out.length + Character.charCount(cp) > 64) break
+                    out.appendCodePoint(cp)
+                }
+                return out.toString().trim().ifEmpty { "your computer" }
             }
         }
     }
 
     /**
-     * Trades the link's one-time code for the Wi-Fi key and makes that computer the active one. Blocks (network):
-     * call it off the main thread. Returns null when paired, otherwise why it failed, which the shell shows in the
-     * phone's language.
+     * Trades the link's one-time code for the Wi-Fi key and adds that computer to the list. It becomes the active one
+     * only when no other computer is active ([afterPairing]); the caller offers the switch. Blocks (network): call it off
+     * the main thread. Returns null when paired, otherwise why it failed, which the shell shows in the phone's language.
      */
     fun claim(link: PairLink): PairFailure? {
         val pinned = pinnedFactory(link.fingerprint)
@@ -935,9 +957,14 @@ class AgentLink(private val context: Context) {
                     val id = link.fingerprint.lowercase()
                     val pc = Pc(id, link.pc, hosts, j.optInt("port", link.port), j.getString("token"),
                         reportedMacs ?: pcs.firstOrNull { it.id == id }?.macs ?: emptyList())
-                    savePcs(pcs.filter { it.id != pc.id } + pc, pc.id)
-                    factory = null
-                    preferredHost = 0
+                    val (list, active) = afterPairing(pcs, activeId, pc)
+                    savePcs(list, active)
+                    // the connection is rebuilt only when it goes to this computer: as the first one, or a new key for
+                    // the one in use; pairing another computer leaves the one in use connected as it was
+                    if (active == pc.id) {
+                        factory = null
+                        preferredHost = 0
+                    }
                 }
                 return null
             } catch (e: javax.net.ssl.SSLException) {
@@ -972,6 +999,17 @@ class AgentLink(private val context: Context) {
          * trackpad), and a recreated activity must not start the schedule over.
          */
         private val searchLock = Any()
+
+        /**
+         * The computer list and the active computer after pairing [pc]: an entry with the same certificate is replaced,
+         * and the computer in use ([current], or the first one as [activePc] reads it) stays in use. A pairing link can
+         * come from anyone, and the active computer is where the phone's notifications and clipboard go: one tap on
+         * Pair must not redirect them. A new computer is active only when it is the first one.
+         */
+        internal fun afterPairing(list: List<Pc>, current: String?, pc: Pc): Pair<List<Pc>, String> {
+            val inUse = (list.firstOrNull { it.id == current } ?: list.firstOrNull())?.id
+            return Pair(list.filter { it.id != pc.id } + pc, inUse ?: pc.id)
+        }
 
         /** The pairing lock of every AgentLink (see [pcsLock]). */
         private val PAIRING_LOCK = Any()

@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 12 and later. allowBackup="false" turns off cloud backup there, but not the device-to-device transfer when a
+     new phone is set up. Nothing of this app may leave the phone either way: the pairing preferences (pairing.xml) hold
+     the Wi-Fi key of every paired computer, the USB preferences (usb.xml) the key the computer reads over adb, and the
+     bridge preferences (bridge.xml) which apps' notifications go to the Mac. A copy on another phone would be paired
+     without its owner pairing it, so a new phone pairs again instead. The rest (the panel's language, WebView storage)
+     is not worth a list to keep in step with the code: excluding whole domains means a file added later is not copied
+     by mistake. -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="root" path="." />
+        <exclude domain="file" path="." />
+        <exclude domain="database" path="." />
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="external" path="." />
+        <exclude domain="device_root" path="." />
+        <exclude domain="device_file" path="." />
+        <exclude domain="device_database" path="." />
+        <exclude domain="device_sharedpref" path="." />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="root" path="." />
+        <exclude domain="file" path="." />
+        <exclude domain="database" path="." />
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="external" path="." />
+        <exclude domain="device_root" path="." />
+        <exclude domain="device_file" path="." />
+        <exclude domain="device_database" path="." />
+        <exclude domain="device_sharedpref" path="." />
+    </device-transfer>
+</data-extraction-rules>

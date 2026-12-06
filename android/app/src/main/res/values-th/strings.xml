@@ -50,4 +50,7 @@
     <string name="bridge_last_off">การแจ้งเตือนล่าสุด: สวิตช์การแจ้งเตือนของ Mac ปิดอยู่</string>
     <string name="bridge_last_failed">การแจ้งเตือนล่าสุดส่งไปไม่ถึง Mac ระบบจะเก็บไว้สองนาที</string>
     <string name="bridge_access_idle">อนุญาตการเข้าถึงการแจ้งเตือนแล้ว แต่ Android ยังไม่ได้เริ่มตัวรับฟัง เปิดหน้าจอนี้อีกครั้ง หรือตรวจสอบการตั้งค่าแบตเตอรี่ของ PhoneBox</string>
+    <string name="pair_switch_message">PhoneBox ยังคงใช้ %1$s เปลี่ยนไปใช้ %2$s ตอนนี้เลยไหม คุณเปลี่ยนภายหลังได้ในภาพรวมหน้า</string>
+    <string name="pair_switch">เปลี่ยน</string>
+    <string name="pair_not_now">ไว้ทีหลัง</string>
 </resources>

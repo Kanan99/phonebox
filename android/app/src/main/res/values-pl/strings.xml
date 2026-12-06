@@ -50,4 +50,7 @@
     <string name="bridge_last_off">Ostatnie powiadomienie: przełącznik powiadomień na Macu jest wyłączony</string>
     <string name="bridge_last_failed">Ostatnie powiadomienie nie dotarło na Maca; jest przechowywane przez dwie minuty</string>
     <string name="bridge_access_idle">Dostęp do powiadomień jest dozwolony, ale Android nie uruchomił jeszcze nasłuchu. Otwórz ten ekran ponownie lub sprawdź ustawienie baterii PhoneBox.</string>
+    <string name="pair_switch_message">PhoneBox nadal używa komputera %1$s. Przełączyć teraz na %2$s? Możesz też przełączyć później w przeglądzie stron.</string>
+    <string name="pair_switch">Przełącz</string>
+    <string name="pair_not_now">Nie teraz</string>
 </resources>

@@ -29,7 +29,14 @@
         </intent>
     </queries>
 
+    <!-- No backup of any kind: the preferences hold the paired computers' Wi-Fi keys and the USB key in plain text, and a
+         copy (adb backup, cloud backup, a new phone's device transfer) would carry them off the phone. The two rule files
+         exclude everything too: dataExtractionRules for Android 12+, where allowBackup="false" alone still allows the
+         device transfer, fullBackupContent for older versions should backup ever be turned on again. -->
     <application
+        android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:fullBackupContent="@xml/backup_rules"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher"
         android:label="PhoneBox"

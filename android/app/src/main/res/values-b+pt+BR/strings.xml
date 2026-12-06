@@ -52,4 +52,7 @@
     <string name="bridge_last_off">Última notificação: o botão de notificações do Mac está desativado</string>
     <string name="bridge_last_failed">A última notificação não chegou ao Mac; ela é mantida por dois minutos</string>
     <string name="bridge_access_idle">O acesso às notificações está permitido, mas o Android ainda não iniciou o receptor. Abra esta tela de novo ou confira a configuração de bateria do PhoneBox.</string>
+    <string name="pair_switch_message">O PhoneBox continua usando %1$s. Mudar para %2$s agora? Você também pode mudar depois na visão geral das páginas.</string>
+    <string name="pair_switch">Mudar</string>
+    <string name="pair_not_now">Agora não</string>
 </resources>

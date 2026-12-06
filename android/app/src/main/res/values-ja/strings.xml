@@ -50,4 +50,7 @@
     <string name="bridge_last_off">直近の通知：Mac の通知スイッチがオフです</string>
     <string name="bridge_last_failed">直近の通知は Mac に届きませんでした。2 分間保持されます</string>
     <string name="bridge_access_idle">通知へのアクセスは許可されていますが、Android がまだリスナーを起動していません。この画面をもう一度開くか、PhoneBox のバッテリー設定を確認してください。</string>
+    <string name="pair_switch_message">PhoneBox は引き続き %1$s を使用します。今すぐ %2$s に切り替えますか？ページ一覧から後で切り替えることもできます。</string>
+    <string name="pair_switch">切り替える</string>
+    <string name="pair_not_now">後で</string>
 </resources>

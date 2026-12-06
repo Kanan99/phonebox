@@ -52,4 +52,7 @@
     <string name="bridge_last_off">Τελευταία ειδοποίηση: ο διακόπτης ειδοποιήσεων του Mac είναι ανενεργός</string>
     <string name="bridge_last_failed">Η τελευταία ειδοποίηση δεν έφτασε στο Mac· διατηρείται για δύο λεπτά</string>
     <string name="bridge_access_idle">Η πρόσβαση στις ειδοποιήσεις επιτρέπεται, αλλά το Android δεν έχει ξεκινήσει ακόμη τον ακροατή. Άνοιξε ξανά αυτή την οθόνη ή έλεγξε τη ρύθμιση μπαταρίας του PhoneBox.</string>
+    <string name="pair_switch_message">Το PhoneBox εξακολουθεί να χρησιμοποιεί τον υπολογιστή %1$s. Εναλλαγή στον %2$s τώρα; Μπορείτε να αλλάξετε και αργότερα στην επισκόπηση σελίδων.</string>
+    <string name="pair_switch">Εναλλαγή</string>
+    <string name="pair_not_now">Όχι τώρα</string>
 </resources>

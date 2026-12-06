@@ -50,4 +50,7 @@
     <string name="bridge_last_off">Letzte Benachrichtigung: Der Benachrichtigungs-Schalter des Macs ist aus</string>
     <string name="bridge_last_failed">Die letzte Benachrichtigung hat den Mac nicht erreicht; sie wird zwei Minuten aufbewahrt</string>
     <string name="bridge_access_idle">Der Zugriff auf Benachrichtigungen ist erlaubt, aber Android hat den Listener noch nicht gestartet. Öffne diesen Bildschirm erneut oder prüfe die Akku-Einstellung von PhoneBox.</string>
+    <string name="pair_switch_message">PhoneBox verwendet weiterhin %1$s. Jetzt zu %2$s wechseln? Sie können auch später in der Seitenübersicht wechseln.</string>
+    <string name="pair_switch">Wechseln</string>
+    <string name="pair_not_now">Nicht jetzt</string>
 </resources>
