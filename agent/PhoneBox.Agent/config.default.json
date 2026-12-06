@@ -64,14 +64,15 @@
   "slack": { "enabled": false, "token": null },
   // MQTT broker (off by default; Settings › General › MQTT, see docs/MQTT.md). The agent connects, the phone never sees any of it.
   // "transport" is "tcp" or "websocket" (then "webSocketPath"). A broker with its own certificate is trusted only through "caFile" or
-  // "pinnedFingerprint" (SHA-256); there is no way to skip the check. "password" is write-only in Settings. "willRetain" stays off
+  // "pinnedFingerprint" (SHA-256); there is no way to skip the check. TLS is on by default (port 8883); without it a "username" and
+  // "password" are sent only to a broker on a private network. "password" is write-only in Settings. "willRetain" stays off
   // unless you want the last will delivered to every device that subscribes (for most boards, right after it connects).
   // "subscriptions": [ { "topic": "home/+/temp", "key": "temp", "field": "sensor.temp", "unit": "°C" } ]: the messages of a topic (+ and # allowed)
   // become the pushed value under that one key (at most 32, each key once; "field" and "unit" are optional), at most once a second per key.
   // "actions": [ { "id": "door", "name": "Door", "kind": "button" | "toggle" | "slider", "topic": "home/door/set", "payload": "OPEN" } ]:
   // what an MQTT widget with "control" on may publish, by id; a toggle also has "payloadOff" and "stateKey", a slider "range" and
   // {value} in its payload. "askFirst" is on and "retain" off unless set; the phone never gets the topics or the payloads
-  "mqtt": { "enabled": false, "host": null, "port": 1883, "transport": "tcp", "webSocketPath": "/mqtt", "tls": false, "caFile": null, "pinnedFingerprint": null, "clientId": null, "username": null, "keepAliveSec": 60, "cleanSession": true, "willTopic": null, "willPayload": null, "willQos": 0, "willRetain": false, "subscriptions": [], "actions": [] },
+  "mqtt": { "enabled": false, "host": null, "port": 8883, "transport": "tcp", "webSocketPath": "/mqtt", "tls": true, "caFile": null, "pinnedFingerprint": null, "clientId": null, "username": null, "keepAliveSec": 60, "cleanSession": true, "willTopic": null, "willPayload": null, "willQos": 0, "willRetain": false, "subscriptions": [], "actions": [] },
 
   // Night mode: between these times the screen dims and only the clock stays. Tap to wake it for 30 s.
   "night": { "enabled": true, "start": "00:30", "end": "07:30", "brightness": 0.02 },

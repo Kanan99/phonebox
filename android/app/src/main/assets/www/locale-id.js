@@ -515,6 +515,8 @@ window.PhoneBoxLocaleData = Object.assign(window.PhoneBoxLocaleData || {}, {
       "s.mqtt.err.auth": "Broker menolak nama pengguna atau kata sandi.",
       "s.mqtt.err.other": "Koneksi gagal. Periksa transportasi, jalur WebSocket, dan berkas CA.",
       "s.mqtt.err.config": "Alamat atau berkas CA tidak dapat digunakan. Masukkan nama host atau alamat IP biasa (tanpa mqtt:// dan tanpa jalur) dan berkas CA yang dapat dibaca.",
+      "s.mqtt.plainHint": "Tanpa TLS, pesan, topik, serta nama pengguna dan kata sandi melintasi jaringan tanpa enkripsi. Broker di internet sebaiknya memakai TLS: tanpa TLS, agen hanya mengirim nama pengguna dan kata sandi ke broker di komputer ini, jaringan lokal Anda, atau Tailscale.",
+      "s.mqtt.err.credentialsNeedTls": "Tidak terhubung: tanpa TLS, nama pengguna dan kata sandi akan melintasi internet tanpa enkripsi. Aktifkan TLS (biasanya port 8883), atau gunakan broker di jaringan lokal Anda atau Tailscale.",
       "s.ha.pickIcon": "Pilih ikon",
       "s.ha.close": "Tutup",
       "s.ha.iconTitle": "Pilih ikon",

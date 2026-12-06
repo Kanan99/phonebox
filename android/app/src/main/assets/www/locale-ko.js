@@ -515,6 +515,8 @@ window.PhoneBoxLocaleData = Object.assign(window.PhoneBoxLocaleData || {}, {
       "s.mqtt.err.auth": "브로커가 사용자 이름 또는 비밀번호를 거부했습니다.",
       "s.mqtt.err.other": "연결에 실패했습니다. 전송 방식, WebSocket 경로, CA 파일을 확인하세요.",
       "s.mqtt.err.config": "주소 또는 CA 파일을 사용할 수 없습니다. mqtt://나 경로가 없는 호스트 이름 또는 IP 주소와 읽을 수 있는 CA 파일을 입력하세요.",
+      "s.mqtt.plainHint": "TLS가 없으면 메시지, 토픽, 사용자 이름과 비밀번호가 암호화되지 않은 채 네트워크를 지나갑니다. 인터넷에 있는 브로커는 TLS를 사용해야 합니다. TLS가 없으면 에이전트는 이 컴퓨터, 로컬 네트워크 또는 Tailscale에 있는 브로커에만 사용자 이름과 비밀번호를 보냅니다.",
+      "s.mqtt.err.credentialsNeedTls": "연결되지 않음: TLS가 없으면 사용자 이름과 비밀번호가 암호화되지 않은 채 인터넷을 지나갑니다. TLS를 켜거나(보통 포트 8883) 로컬 네트워크 또는 Tailscale에 있는 브로커를 사용하세요.",
       "s.ha.pickIcon": "아이콘 선택",
       "s.ha.close": "닫기",
       "s.ha.iconTitle": "아이콘 선택",

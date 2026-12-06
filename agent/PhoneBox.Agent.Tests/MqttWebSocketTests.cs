@@ -14,7 +14,7 @@ using Xunit;
 public sealed class MqttWebSocketTests
 {
     /// <summary>Hands what a WebSocket client sends on "/mqtt" to the broker's TCP port, and the broker's answers back.</summary>
-    private static async Task<(WebApplication App, int Port)> BridgeAsync(int brokerPort, X509Certificate2? cert)
+    internal static async Task<(WebApplication App, int Port)> BridgeAsync(int brokerPort, X509Certificate2? cert)
     {
         for (var attempt = 0; ; attempt++)
         {

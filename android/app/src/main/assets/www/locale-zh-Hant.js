@@ -515,6 +515,8 @@ window.PhoneBoxLocaleData = Object.assign(window.PhoneBoxLocaleData || {}, {
       "s.mqtt.err.auth": "broker 拒絕了使用者名稱或密碼。",
       "s.mqtt.err.other": "連線失敗。請檢查傳輸方式、WebSocket 路徑和 CA 檔案。",
       "s.mqtt.err.config": "無法使用該位址或 CA 檔案。請填寫單純的主機名稱或 IP 位址（不要帶 mqtt:// 和路徑）以及可讀取的 CA 檔案。",
+      "s.mqtt.plainHint": "不使用 TLS 時，訊息、主題以及使用者名稱和密碼都會以未加密的形式在網路上傳輸。網際網路上的 broker 應使用 TLS：不使用 TLS 時，代理程式只會將使用者名稱和密碼傳送給本機、區域網路或 Tailscale 中的 broker。",
+      "s.mqtt.err.credentialsNeedTls": "未連線：不使用 TLS 時，使用者名稱和密碼會以未加密的形式經過網際網路。請開啟 TLS（通常為 8883 連接埠），或使用區域網路或 Tailscale 中的 broker。",
       "s.ha.pickIcon": "選擇圖示",
       "s.ha.close": "關閉",
       "s.ha.iconTitle": "選擇一個圖示",

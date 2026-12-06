@@ -759,6 +759,7 @@ body.solo #general > h2, body.solo #general > .lead { display: none; }
         </div>
         <div class="row" style="margin:12px 0 4px"><label class="switch"><input type="checkbox" data-bind="mqtt.cleanSession" aria-labelledby="mqttCleanLabel"><span></span></label> <span id="mqttCleanLabel" data-i18n="s.mqtt.clean">Clean session</span></div>
         <div class="row" style="margin:12px 0 4px"><label class="switch"><input type="checkbox" data-bind="mqtt.tls" aria-labelledby="mqttTlsLabel"><span></span></label> <span id="mqttTlsLabel" data-i18n="s.mqtt.tls">Use TLS</span></div>
+        <p class="hint" id="mqttPlainHint" style="margin:0 0 12px" data-i18n="s.mqtt.plainHint" hidden>Without TLS, the messages, the topics and any user name and password cross the network unencrypted. A broker on the internet should use TLS: without it, the agent sends a user name and password only to a broker on this computer, your local network or Tailscale.</p>
         <div class="grid2">
           <div class="field"><label for="mqttCa" data-i18n="s.mqtt.ca">CA certificate file</label><input id="mqttCa" type="text" data-bind="mqtt.caFile" autocomplete="off" spellcheck="false"></div>
           <div class="field"><label for="mqttPin" data-i18n="s.mqtt.pin">or certificate fingerprint (SHA-256)</label><input id="mqttPin" type="text" data-bind="mqtt.pinnedFingerprint" autocomplete="off" spellcheck="false"></div>
@@ -3123,8 +3124,24 @@ function renderMqtt() {
   $('mqttPassword').value = typeof cfg.mqtt.password === 'string' ? cfg.mqtt.password : '';
   $('mqttPassword').placeholder = saved ? '••••••••' : '';
   $('mqttPasswordRemove').hidden = !saved;
+  $('mqttPlainHint').hidden = !!cfg.mqtt.tls;
   renderMqttSubs();
   renderMqttActions();
+}
+// TLS and its port go together: switching TLS moves the other default port (1883 plain, 8883 TLS) along, and leaves any
+// other port alone. A first setup (no address yet) still holding the old plain defaults starts with TLS when it is
+// switched on, in plain sight before it is saved; a configured broker keeps what was saved.
+function mqttTlsChanged(p) {
+  const m = cfg.mqtt;
+  if (p === 'mqtt.enabled') {
+    if (!m.enabled || m.host || m.tls || m.port !== 1883) return;
+    m.tls = true;
+    document.querySelector('[data-bind="mqtt.tls"]').checked = true;
+  }
+  if (m.tls && m.port === 1883) m.port = 8883;
+  else if (!m.tls && m.port === 8883) m.port = 1883;
+  $('mqttPort').value = m.port;
+  $('mqttPlainHint').hidden = !!m.tls;
 }
 // the actions: what an MQTT widget may publish, by id. The agent applies the same rules on save (MqttConfig.NormalizedActions)
 // and drops an action that breaks them, so such a row is marked here and the page does not save while one is there
@@ -3266,7 +3283,7 @@ async function renderSlackScopes() {
   $('slackScopes').hidden = !extra.length;
 }
 setInterval(renderSlackScopes, 10000);
-const mqttError = (kind) => t('s.mqtt.err.' + (['dns', 'refused', 'timeout'].includes(kind) ? 'network' : ['tls', 'auth', 'config'].includes(kind) ? kind : 'other'));
+const mqttError = (kind) => t('s.mqtt.err.' + (['dns', 'refused', 'timeout'].includes(kind) ? 'network' : ['tls', 'auth', 'config'].includes(kind) ? kind : kind === 'credentials-need-tls' ? 'credentialsNeedTls' : 'other'));
 let mqttTestedAt = 0;
 $('mqttTest').onclick = async () => {
   mqttTestedAt = Date.now();
@@ -3658,7 +3675,7 @@ const RULE_PRESETS = [
 let activeRules = [];
 
 function renderRules() {
-  cfg.rules ??= []; cfg.calendars ??= []; cfg.feeds ??= []; cfg.cameras ??= { ffmpeg: '', sources: [] }; cfg.photos ??= { source: 'folder', folder: '', subfolders: true, immichUrl: '', immichKey: '', immichAlbum: '', immichAlbumName: '' }; cfg.console ??= { profiles: [] }; cfg.phones ??= []; cfg.homeAssistant ??= {}; cfg.mqtt ??= { enabled: false, port: 1883, transport: 'tcp', webSocketPath: '/mqtt', keepAliveSec: 60, cleanSession: true, subscriptions: [], actions: [] }; cfg.obs ??= { enabled: false, url: 'ws://127.0.0.1:4455' }; cfg.phoneMic ??= { enabled: false, source: 'mic-camcorder', endpoint: 'CABLE Input', latencyMs: 50, maxBufferMs: 150, gain: 1, serverPath: null, startMuted: false }; cfg.discord ??= { enabled: false }; cfg.steam ??= { enabled: false };
+  cfg.rules ??= []; cfg.calendars ??= []; cfg.feeds ??= []; cfg.cameras ??= { ffmpeg: '', sources: [] }; cfg.photos ??= { source: 'folder', folder: '', subfolders: true, immichUrl: '', immichKey: '', immichAlbum: '', immichAlbumName: '' }; cfg.console ??= { profiles: [] }; cfg.phones ??= []; cfg.homeAssistant ??= {}; cfg.mqtt ??= { enabled: false, port: 8883, tls: true, transport: 'tcp', webSocketPath: '/mqtt', keepAliveSec: 60, cleanSession: true, subscriptions: [], actions: [] }; cfg.obs ??= { enabled: false, url: 'ws://127.0.0.1:4455' }; cfg.phoneMic ??= { enabled: false, source: 'mic-camcorder', endpoint: 'CABLE Input', latencyMs: 50, maxBufferMs: 150, gain: 1, serverPath: null, startMuted: false }; cfg.discord ??= { enabled: false }; cfg.steam ??= { enabled: false };
   $('rulePresets').replaceChildren(...RULE_PRESETS.map(([label, make]) => h('button', { class: 'btn', onclick: () => {
     cfg.rules.push({ id: '', enabled: true, ...make() });
     renderRules(); changed();
@@ -4799,6 +4816,7 @@ function bindForm() {
       if (p === 'lan.enabled') renderLanStatus();
       if (p === 'bridge.notifications') renderBridge();
       if (p === 'claude.answerQuestions') renderClaudeAnswers();
+      if (p === 'mqtt.tls' || p === 'mqtt.enabled') mqttTlsChanged(p);
       if (p === 'photos.source' || p === 'photos.immichUrl' || p === 'photos.immichKey') renderPhotoSource();
       changed();
     };

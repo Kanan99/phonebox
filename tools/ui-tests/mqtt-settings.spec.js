@@ -35,10 +35,11 @@ test('it is off by default and nothing is retained unless asked', async ({ page 
   await expect(page.locator('#mqttCard')).toBeVisible();
   await expect(page.locator('[data-bind="mqtt.enabled"]')).not.toBeChecked();
   await expect(page.locator('[data-bind="mqtt.willRetain"]')).not.toBeChecked();
-  await expect(page.locator('[data-bind="mqtt.tls"]')).not.toBeChecked();
-  // a configuration without the section still shows the defaults
+  // a configuration without the section still shows the defaults: TLS, on its port
+  await expect(page.locator('[data-bind="mqtt.tls"]')).toBeChecked();
+  await expect(page.locator('#mqttPlainHint')).toBeHidden();
   await expect(page.locator('#mqttTransport')).toHaveValue('tcp');
-  await expect(page.locator('#mqttPort')).toHaveValue('1883');
+  await expect(page.locator('#mqttPort')).toHaveValue('8883');
   await expect(page.locator('#mqttKeepAlive')).toHaveValue('60');
   await expect(page.locator('[data-bind="mqtt.cleanSession"]')).toBeChecked();
   await expect(page.locator('#mqttCard')).toContainText('Leave this off unless you are sure');
@@ -94,11 +95,40 @@ test('Test sends the page\'s settings without the saved-password flag, and shows
   sent = await page.evaluate(() => window.__mqttCalls[1]);
   expect(sent.password).toBe('typed');
 
-  for (const [kind, text] of [['config', 'cannot be used'], ['refused', 'could not be reached'], ['dns', 'could not be reached'], ['timeout', 'could not be reached'], ['tls', 'certificate was not accepted'], ['protocol', 'The connection failed']]) {
+  for (const [kind, text] of [['config', 'cannot be used'], ['refused', 'could not be reached'], ['dns', 'could not be reached'], ['timeout', 'could not be reached'], ['tls', 'certificate was not accepted'], ['protocol', 'The connection failed'], ['credentials-need-tls', 'Turn on TLS']]) {
     await page.evaluate((k) => { window.__mqttAnswer = { ok: false, errorKind: k }; }, kind);
     await page.locator('#mqttTest').click();
     await expect(page.locator('#mqttState')).toContainText(text);
   }
+});
+
+test('TLS takes its default port along, warns when off, and a saved plain broker keeps its settings', async ({ page }) => {
+  await open(page, config({ enabled: true, host: 'broker.lan', port: 1883, tls: false }));
+  const tls = page.locator('[data-bind="mqtt.tls"]');
+  const tlsSwitch = page.locator('label.switch', { has: tls });
+  await expect(tls).not.toBeChecked(); // saved without TLS: not switched behind the user's back
+  await expect(page.locator('#mqttPort')).toHaveValue('1883');
+  await expect(page.locator('#mqttPlainHint')).toBeVisible();
+  await expect(page.locator('#mqttPlainHint')).toContainText('A broker on the internet should use TLS');
+  await tlsSwitch.click();
+  await expect(tls).toBeChecked();
+  await expect(page.locator('#mqttPort')).toHaveValue('8883');
+  await expect(page.locator('#mqttPlainHint')).toBeHidden();
+  await tlsSwitch.click();
+  await expect(page.locator('#mqttPort')).toHaveValue('1883');
+  // a port of its own stays as typed
+  await page.locator('#mqttPort').fill('9001');
+  await tlsSwitch.click();
+  await expect(page.locator('#mqttPort')).toHaveValue('9001');
+  expect(await page.evaluate(() => [cfg.mqtt.tls, cfg.mqtt.port])).toEqual([true, 9001]);
+});
+
+test('a first setup with the old plain defaults starts with TLS when switched on', async ({ page }) => {
+  await open(page, config({ enabled: false, host: null, port: 1883, tls: false }));
+  await page.locator('label.switch', { has: page.locator('[data-bind="mqtt.enabled"]') }).click();
+  await expect(page.locator('[data-bind="mqtt.tls"]')).toBeChecked();
+  await expect(page.locator('#mqttPort')).toHaveValue('8883');
+  expect(await page.evaluate(() => [cfg.mqtt.enabled, cfg.mqtt.tls, cfg.mqtt.port])).toEqual([true, true, 8883]);
 });
 
 test('Revert brings the password field back to what is saved', async ({ page }) => {

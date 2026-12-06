@@ -69,6 +69,9 @@ test('an error is shown by its kind, in words', async ({ page }) => {
   await expect(widget(page).locator('.mq-state')).toHaveClass(/error/);
   await page.evaluate(() => { window.__mqtt = { state: 'error', lastMessageAt: null, errorKind: 'refused' }; });
   await expect(widget(page).locator('.mq-text')).toContainText('could not be reached', { timeout: 12_000 });
+  // a login the agent would not send in clear text over the internet
+  await page.evaluate(() => { window.__mqtt = { state: 'error', lastMessageAt: null, errorKind: 'credentials-need-tls' }; });
+  await expect(widget(page).locator('.mq-text')).toContainText('Turn on TLS', { timeout: 12_000 });
   // the values stay: they come from the push store, not from the connection
   await expect(widget(page).locator('.mq-v')).toHaveText('22.4°C');
 });

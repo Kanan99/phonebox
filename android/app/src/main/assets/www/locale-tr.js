@@ -53,6 +53,8 @@ window.PhoneBoxLocaleData = Object.assign(window.PhoneBoxLocaleData || {}, {
       "s.mqtt.err.auth": "Broker kullanıcı adını veya parolayı reddetti.",
       "s.mqtt.err.other": "Bağlantı başarısız oldu. Aktarımı, WebSocket yolunu ve CA dosyasını kontrol edin.",
       "s.mqtt.err.config": "Adres veya CA dosyası kullanılamıyor. Düz bir ana makine adı ya da IP adresi (mqtt:// ve yol olmadan) ve okunabilen bir CA dosyası girin.",
+      "s.mqtt.plainHint": "TLS olmadan mesajlar, konular ve kullanıcı adı ile parola ağda şifrelenmeden iletilir. İnternetteki bir broker TLS kullanmalıdır: TLS olmadan ajan kullanıcı adı ve parolayı yalnızca bu bilgisayardaki, yerel ağınızdaki veya Tailscale'deki bir broker'a gönderir.",
+      "s.mqtt.err.credentialsNeedTls": "Bağlanılmadı: TLS olmadan kullanıcı adı ve parola internette şifrelenmeden iletilirdi. TLS'yi açın (genellikle 8883 numaralı bağlantı noktası) veya yerel ağınızda ya da Tailscale'de bir broker kullanın.",
       "s.display.weekStart": "Haftanın ilk günü",
       "s.display.weekStart.monday": "Pazartesi",
       "s.display.weekStart.sunday": "Pazar",

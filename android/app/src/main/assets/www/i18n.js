@@ -563,6 +563,8 @@
       's.mqtt.err.auth': 'The broker refused the user name or password.',
       's.mqtt.err.other': 'The connection failed. Check the transport, the WebSocket path and the CA file.',
       's.mqtt.err.config': 'The address or the CA file cannot be used. Enter a plain host name or IP address (no mqtt:// and no path) and a CA file that can be read.',
+      's.mqtt.plainHint': 'Without TLS, the messages, the topics and any user name and password cross the network unencrypted. A broker on the internet should use TLS: without it, the agent sends a user name and password only to a broker on this computer, your local network or Tailscale.',
+      's.mqtt.err.credentialsNeedTls': 'Not connected: without TLS, the user name and password would cross the internet unencrypted. Turn on TLS (usually port 8883), or use a broker on your local network or Tailscale.',
       's.ha.pickIcon': 'Pick icon',
       's.ha.close': 'Close',
       's.ha.iconTitle': 'Choose an icon',

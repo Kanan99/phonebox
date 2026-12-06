@@ -12,10 +12,12 @@ name, password or topics.
 
 ## Set it up
 
-1. In **Settings › General › MQTT**, enter the broker's **Address** and **Port** (1883 for a plain connection, 8883
-   for TLS, the usual WebSocket ports are 8083 and 8084 or whatever the broker says).
+1. In **Settings › General › MQTT**, enter the broker's **Address** and **Port** (8883 for TLS, 1883 for a plain
+   connection, the usual WebSocket ports are 8083 and 8084 or whatever the broker says). **Use TLS** is on for a new
+   setup; see [TLS and plain connections](#tls-and-plain-connections) for a broker without it.
 2. Choose the **Transport**: TCP, or WebSocket (then the **WebSocket path**, usually `/mqtt`).
-3. If the broker wants a login, enter the **User name** and the **Password**.
+3. If the broker wants a login, enter the **User name** and the **Password**. Without TLS, a login is sent only to a
+   broker on a private network.
 4. Press **Test**: it connects once with what is on the page (even before you save) and disconnects.
 5. Turn on **Connect to an MQTT broker** and save. The line next to **Test** then shows whether the connection holds.
 
@@ -88,8 +90,41 @@ trusted in one of two ways:
   prints it (colons and capitals are fine). Only that exact certificate is accepted, whatever its name or expiry date,
   so enter the new fingerprint when the broker's certificate is renewed. When both are set, the fingerprint is used.
 
-The password and the other settings travel in clear text without TLS. Use TLS whenever the broker is not on a network
-you trust.
+## TLS and plain connections
+
+**Use TLS** is on for a new setup, on port 8883. Switching it on moves the port from 1883 to 8883, and switching it off
+moves it back; any other port stays as you typed it. Settings saved before this default keep what they say: a broker you
+set up without TLS keeps connecting without it. A first setup that still has the old plain defaults (no address yet)
+gets TLS when you switch **Connect to an MQTT broker** on, before you save, and you can switch it off again.
+
+Without TLS (plain TCP, or `ws://` for a WebSocket), everything crosses the network unencrypted: the topics, the
+messages and, in MQTT's CONNECT packet, the user name and password. A broker on the internet should therefore use TLS.
+The agent enforces this for the login: without TLS it sends a user name and password only when every address the
+broker's name resolves to is in a private range, or on the computer's own local network:
+
+| Range | What it is |
+|---|---|
+| `127.0.0.0/8`, `::1` | This computer |
+| `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` | A private network (RFC 1918) |
+| `fc00::/7` | An IPv6 unique local address |
+| `169.254.0.0/16`, `fe80::/10` | Link-local |
+| `100.64.0.0/10` | Tailscale (its traffic is already encrypted by WireGuard; Tailscale's IPv6 addresses are unique local) |
+| A network of one of this computer's interfaces | The computer's own local network, read from its network interfaces when it connects (interfaces that are up, loopback aside): the prefix of each address, such as the `/64` from which a dual-stack home network hands out global IPv6 addresses. A broker in it is reached without a router, so a `.local` name that also resolves to a global IPv6 address still connects. Prefixes shorter than `/16` (IPv4) or `/48` (IPv6) are ignored |
+
+An IPv4 address written as IPv6 (`::ffff:192.168.1.5`) counts as the IPv4 address. Any other address, or a name with one
+such address among private ones, is refused before anything is sent: no connection is made, the status and **Test**
+report the kind `credentials-need-tls`, and the settings page asks you to turn on TLS or use a broker on your network or
+Tailscale. A broker without a login is still reached without TLS wherever it is, and the settings page notes that its
+traffic is unencrypted.
+
+A WebSocket with a login and without TLS (`ws://`) always goes straight to the broker, never through the system's HTTP
+proxy: the proxy would otherwise receive the login in clear text, wherever the broker is. With TLS (`wss://`) the system
+proxy is still used, as it only relays a tunnel that TLS seals from end to end (and the certificate is still checked);
+a `ws://` broker without a login also keeps it.
+
+The check looks at the addresses when the agent connects; the connection then looks the name up again. A name server
+that answers differently the second time could still steer the login elsewhere, so a broker reached through a name you
+do not control should use TLS.
 
 ## The password
 
@@ -155,10 +190,21 @@ In **Settings › General › MQTT**, under **Actions**, each row is something t
 `GET /api/mqtt/status` (on the computer, and over Wi-Fi with the phone's key for the MQTT widget; never with the webhook
 key) answers with the state (`off`, `connecting`, `connected` or
 `error`), the time of the last message in milliseconds since 1970 (`null` until one arrives) and, when something is wrong,
-a kind of error: `dns`, `refused`, `timeout`, `tls`, `auth`, `protocol`, `config` (the address is not a plain host name or IP address, or the CA file cannot be read) or `other`. Never the address, the user
+a kind of error: `dns`, `refused`, `timeout`, `tls`, `auth`, `protocol`, `config` (the address is not a plain host name or IP address, or the CA file cannot be read),
+`credentials-need-tls` (a user name and password without TLS to a broker outside a private network, see
+[TLS and plain connections](#tls-and-plain-connections)) or `other`. Never the address, the user
 name, a topic or the error's own text, which usually names the broker.
 
 ## What the broker sees
 
 A public broker sees this computer's address, the client id, the user name, the topics you subscribe to and everything
-the agent sends it. See [PRIVACY.md](../PRIVACY.md).
+the agent sends it. With TLS, only the broker sees them; without it, so does every network on the way, which is why the
+agent sends a login without TLS only to a broker on a private network
+([TLS and plain connections](#tls-and-plain-connections)). See [PRIVACY.md](../PRIVACY.md).
+
+The broker also decides what the agent hears. Every message on a subscribed topic becomes a pushed value, and a
+[rule](GUIDE.md#rules) that watches that key ("a pushed value is above…") can run a shortcut, which can start programs or press
+keys on this computer. Whoever can publish to those topics (the broker's operator, any client its access list lets in,
+anyone on the way without TLS) can therefore set off those rules. Subscribe only to topics on a broker you trust, give a
+rule that runs something powerful a key that only a trusted device publishes to, and keep public brokers for values
+that run nothing.

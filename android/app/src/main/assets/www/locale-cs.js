@@ -515,6 +515,8 @@ window.PhoneBoxLocaleData = Object.assign(window.PhoneBoxLocaleData || {}, {
       "s.mqtt.err.auth": "Broker odmítl uživatelské jméno nebo heslo.",
       "s.mqtt.err.other": "Připojení se nezdařilo. Zkontrolujte přenos, cestu WebSocket a soubor CA.",
       "s.mqtt.err.config": "Adresu nebo soubor CA nelze použít. Zadejte prostý název hostitele nebo IP adresu (bez mqtt:// a bez cesty) a čitelný soubor CA.",
+      "s.mqtt.plainHint": "Bez TLS putují zprávy, témata i uživatelské jméno a heslo sítí nešifrovaně. Broker na internetu by měl používat TLS: bez něj agent posílá uživatelské jméno a heslo jen brokeru na tomto počítači, v místní síti nebo v Tailscale.",
+      "s.mqtt.err.credentialsNeedTls": "Nepřipojeno: bez TLS by uživatelské jméno a heslo putovaly internetem nešifrovaně. Zapněte TLS (obvykle port 8883), nebo použijte broker v místní síti či v Tailscale.",
       "s.ha.pickIcon": "Vybrat ikonu",
       "s.ha.close": "Close",
       "s.ha.iconTitle": "Vyberte ikonu",

@@ -511,6 +511,8 @@ window.PhoneBoxLocaleData = Object.assign(window.PhoneBoxLocaleData || {}, {
       "s.mqtt.err.auth": "Brokerul a refuzat numele de utilizator sau parola.",
       "s.mqtt.err.other": "Conexiunea a eșuat. Verifică transportul, calea WebSocket și fișierul CA.",
       "s.mqtt.err.config": "Adresa sau fișierul CA nu poate fi folosit. Introdu un simplu nume de gazdă sau o adresă IP (fără mqtt:// și fără cale) și un fișier CA care poate fi citit.",
+      "s.mqtt.plainHint": "Fără TLS, mesajele, topicurile, precum și numele de utilizator și parola trec prin rețea necriptate. Un broker de pe internet ar trebui să folosească TLS: fără el, agentul trimite numele de utilizator și parola doar unui broker de pe acest computer, din rețeaua locală sau din Tailscale.",
+      "s.mqtt.err.credentialsNeedTls": "Neconectat: fără TLS, numele de utilizator și parola ar trece prin internet necriptate. Activează TLS (de obicei portul 8883) sau folosește un broker din rețeaua locală sau din Tailscale.",
       "s.ha.pickIcon": "Alege pictograma",
       "s.ha.close": "Închide",
       "s.ha.iconTitle": "Alege o pictogramă",

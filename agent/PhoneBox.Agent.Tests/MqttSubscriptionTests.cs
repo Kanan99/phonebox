@@ -33,7 +33,7 @@ public sealed class MqttSubscriptionTests : IDisposable
 
     private static MqttConfig Config(int port, string clientId, params MqttSubscription[] subs) => new()
     {
-        Enabled = true, Host = "127.0.0.1", Port = port, ClientId = clientId, Subscriptions = [.. subs],
+        Enabled = true, Host = "127.0.0.1", Port = port, Tls = false, ClientId = clientId, Subscriptions = [.. subs],
     };
 
     private static MqttConfig WithLogin(MqttConfig cfg)

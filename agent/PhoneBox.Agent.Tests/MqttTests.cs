@@ -88,7 +88,8 @@ public sealed class MqttTests : IDisposable
             KeepAliveSec = 1, WillTopic = "home/#", WillQos = 9, WillRetain = true, PinnedFingerprint = "nope",
         });
         Assert.Equal("mqtt://broker.local/path", c.Host); // kept as typed; connecting says it is no host name (below)
-        Assert.Equal(1883, c.Port);
+        Assert.Equal(8883, c.Port); // TLS is on by default, so its port
+        Assert.Equal(1883, MqttConfig.Normalized(new MqttConfig { Port = 0, Tls = false }).Port);
         Assert.Equal("tcp", c.Transport);
         Assert.Equal("/mqtt", c.WebSocketPath);
         Assert.Equal(5, c.KeepAliveSec);
@@ -148,10 +149,10 @@ public sealed class MqttTests : IDisposable
     public void ASaveWithoutAPasswordKeepsTheStoredOneAndAnEmptyOneRemovesIt()
     {
         var stored = Config(1883);
-        var left = new AgentConfig { Mqtt = new() { Host = "127.0.0.1", Port = 1883, Username = User, Password = null } };
+        var left = new AgentConfig { Mqtt = new() { Host = "127.0.0.1", Port = 1883, Tls = false, Username = User, Password = null } };
         Assert.True(MqttConfig.KeepPassword(left, stored));
         Assert.Equal(Password, left.Mqtt.Password);
-        var replaced = new AgentConfig { Mqtt = new() { Host = "127.0.0.1", Port = 1883, Username = User, Password = "new-one" } };
+        var replaced = new AgentConfig { Mqtt = new() { Host = "127.0.0.1", Port = 1883, Tls = false, Username = User, Password = "new-one" } };
         Assert.False(MqttConfig.KeepPassword(replaced, stored));
         Assert.Equal("new-one", replaced.Mqtt.Password);
 
@@ -175,7 +176,7 @@ public sealed class MqttTests : IDisposable
     public void TheTestUsesTheStoredPasswordOnlyForTheBrokerItWasSavedFor()
     {
         var stored = Config(1883);
-        var same = MqttConfig.ForTest(new MqttConfig { Host = "127.0.0.1", Port = 1883, Username = User, Password = null }, stored);
+        var same = MqttConfig.ForTest(new MqttConfig { Host = "127.0.0.1", Port = 1883, Tls = false, Username = User, Password = null }, stored);
         Assert.Equal(Password, same.Password);
         // another host, port or user: the page could be collecting the password with a broker of its own
         Assert.Null(MqttConfig.ForTest(new MqttConfig { Host = "evil.example", Port = 1883, Username = User }, stored).Password);

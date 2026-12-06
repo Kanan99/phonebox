@@ -515,6 +515,8 @@ window.PhoneBoxLocaleData = Object.assign(window.PhoneBoxLocaleData || {}, {
       "s.mqtt.err.auth": "ブローカーがユーザー名またはパスワードを拒否しました。",
       "s.mqtt.err.other": "接続に失敗しました。トランスポート、WebSocket のパス、CA ファイルを確認してください。",
       "s.mqtt.err.config": "アドレスまたは CA ファイルを使用できません。mqtt:// やパスを含まないホスト名または IP アドレスと、読み取れる CA ファイルを入力してください。",
+      "s.mqtt.plainHint": "TLS を使わないと、メッセージ、トピック、ユーザー名とパスワードは暗号化されずにネットワークを流れます。インターネット上のブローカーには TLS を使ってください。TLS なしの場合、エージェントがユーザー名とパスワードを送るのは、このコンピューター、ローカルネットワーク、または Tailscale 上のブローカーだけです。",
+      "s.mqtt.err.credentialsNeedTls": "接続していません: TLS なしでは、ユーザー名とパスワードが暗号化されずにインターネットを流れます。TLS をオンにする (通常はポート 8883) か、ローカルネットワークまたは Tailscale 上のブローカーを使ってください。",
       "s.ha.pickIcon": "アイコンを選択",
       "s.ha.close": "閉じる",
       "s.ha.iconTitle": "アイコンを選択",

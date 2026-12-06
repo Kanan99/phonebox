@@ -1822,7 +1822,7 @@ W.push = {
 // topic), the values of the keys it lists, read from the pushed values as a Pushed value widget reads them, and, with its
 // control option on (off by default), the actions it lists: buttons, toggles and sliders defined in Settings › General ›
 // MQTT › Actions. The phone sends an action's id, and for a slider a number; the topic and the message stay on the computer.
-const MQTT_ERR = (kind) => 's.mqtt.err.' + (['dns', 'refused', 'timeout'].includes(kind) ? 'network' : ['tls', 'auth', 'config'].includes(kind) ? kind : 'other');
+const MQTT_ERR = (kind) => 's.mqtt.err.' + (['dns', 'refused', 'timeout'].includes(kind) ? 'network' : ['tls', 'auth', 'config'].includes(kind) ? kind : kind === 'credentials-need-tls' ? 'credentialsNeedTls' : 'other');
 const MQTT_ARM_MS = 4000;
 // the agent's refusals by their code, in the panel's language (the agent's own English words when the code is not known)
 const MQTT_REFUSED = {

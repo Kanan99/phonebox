@@ -1,3 +1,4 @@
+using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Authentication;
@@ -24,6 +25,17 @@ public sealed record MqttTestResult(bool Ok, string? ErrorKind);
 internal sealed class MqttFailure(string kind) : Exception(kind)
 {
     public string Kind { get; } = kind;
+}
+
+/// <summary>
+/// What the plain-login check (<see cref="MqttConnection"/>) asks the system: what a name resolves to, and the prefixes
+/// of this computer's interfaces. Tests answer both themselves.
+/// </summary>
+internal sealed class MqttNetwork
+{
+    public static readonly MqttNetwork System = new();
+    public Func<string, CancellationToken, Task<IPAddress[]>> Lookup { get; init; } = Dns.GetHostAddressesAsync;
+    public Func<IReadOnlyList<MqttConnection.OnLinkPrefix>> OnLinkPrefixes { get; init; } = MqttConnection.SystemOnLinkPrefixes;
 }
 
 /// <summary>
@@ -95,6 +107,8 @@ internal sealed class MqttTrust
 public sealed class MqttConnection(ConfigStore config, ILogger<MqttConnection> log, PushStore? push = null) : BackgroundService
 {
     public const string Off = "off", Connecting = "connecting", Connected = "connected", Error = "error";
+    /// <summary>The error kind for a login that would cross the internet in clear text (see <see cref="RequirePrivateNetworkAsync"/>).</summary>
+    public const string CredentialsNeedTls = "credentials-need-tls";
     private static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(10);
     private static readonly SemaphoreSlim TestGate = new(1, 1);
 
@@ -327,13 +341,16 @@ public sealed class MqttConnection(ConfigStore config, ILogger<MqttConnection> l
     private static string ClientIdOf(MqttConfig cfg) => cfg.ClientId ?? "phonebox-" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(Environment.MachineName)))[..8].ToLowerInvariant();
 
     /// <summary>Settings › Test connection: connects once with these settings, then disconnects. Its client id differs from the real connection's, so the broker does not drop that one.</summary>
-    public static async Task<MqttTestResult> TestAsync(MqttConfig cfg, CancellationToken ct)
+    public static Task<MqttTestResult> TestAsync(MqttConfig cfg, CancellationToken ct) => TestAsync(cfg, ct, null);
+
+    /// <param name="network">For tests: name lookups and this computer's networks (default: the system's).</param>
+    internal static async Task<MqttTestResult> TestAsync(MqttConfig cfg, CancellationToken ct, MqttNetwork? network)
     {
         if (cfg.Host is null) return new(false, "config");
         await TestGate.WaitAsync(ct);
         try
         {
-            using var client = await OpenAsync(cfg, "-test", ct);
+            using var client = await OpenAsync(cfg, "-test", ct, network: network);
             if (client.IsConnected)
             {
                 using var closing = new CancellationTokenSource(TimeSpan.FromSeconds(2));
@@ -347,10 +364,13 @@ public sealed class MqttConnection(ConfigStore config, ILogger<MqttConnection> l
     }
 
     /// <summary>A connected client. Throws <see cref="MqttFailure"/> (a kind only) when the connection cannot be made.</summary>
-    internal static async Task<IMqttClient> OpenAsync(MqttConfig cfg, string idSuffix, CancellationToken ct, Action<IMqttClient>? attach = null)
+    internal static async Task<IMqttClient> OpenAsync(MqttConfig cfg, string idSuffix, CancellationToken ct, Action<IMqttClient>? attach = null, MqttNetwork? network = null)
     {
         // the saved text may be anything (a pasted mqtt:// address): only a plain host name or IP address is connected to
-        if (MqttConfig.CleanHost(cfg.Host) is null) throw new MqttFailure("config");
+        if (MqttConfig.CleanHost(cfg.Host) is not { } host) throw new MqttFailure("config");
+        // before the client exists: a refused login must not leave this computer in any form, not even as a CONNECT
+        // packet (the password is in it)
+        if (PlainLogin(cfg)) await RequirePrivateNetworkAsync(host, network ?? MqttNetwork.System, ct);
         var trust = new MqttTrust(cfg);
         var client = new MqttClientFactory().CreateMqttClient();
         try
@@ -371,6 +391,118 @@ public sealed class MqttConnection(ConfigStore config, ILogger<MqttConnection> l
         }
     }
 
+    /// <summary>A user name (and with it the password) that would travel without TLS: plain TCP or ws://.</summary>
+    private static bool PlainLogin(MqttConfig cfg) => !cfg.Tls && cfg.Username is not null;
+
+    /// <summary>
+    /// A user name and password without TLS (plain TCP or ws://) go only to a broker on a private network: every address
+    /// the name resolves to must be in a private range (<see cref="IsPrivateNetwork"/>) or on this computer's own local
+    /// network (<see cref="IsOnLink"/>). Anything else is refused with <see cref="CredentialsNeedTls"/>, so a broker on
+    /// the internet never gets the login in clear text.
+    /// </summary>
+    /// <remarks>
+    /// MQTTnet looks the name up again when it connects, and the address is deliberately not pinned: a name with
+    /// several addresses keeps the system's fallback from one to the next (localhost as ::1, then 127.0.0.1). A name
+    /// server that answers differently the second time could still steer the login elsewhere; this check guards a
+    /// broker the user chose, not against a hostile name server, which only TLS does.
+    /// </remarks>
+    private static async Task RequirePrivateNetworkAsync(string host, MqttNetwork network, CancellationToken ct)
+    {
+        IPAddress[] addresses;
+        using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct))
+        {
+            timeout.CancelAfter(ConnectTimeout);
+            try { addresses = IPAddress.TryParse(host, out var ip) ? [ip] : await network.Lookup(host, timeout.Token); }
+            catch (Exception) when (ct.IsCancellationRequested) { throw new OperationCanceledException(ct); }
+            catch (Exception ex) { throw new MqttFailure(KindOf(ex, false)); }
+        }
+        // no address at all is not "every address is private"
+        if (addresses.Length == 0) throw new MqttFailure("dns");
+        if (addresses.All(IsPrivateNetwork)) return;
+        // only now: reading the interfaces costs more than a range check, and most brokers pass that
+        var onLink = network.OnLinkPrefixes();
+        if (!addresses.All(a => IsPrivateNetwork(a) || IsOnLink(a, onLink))) throw new MqttFailure(CredentialsNeedTls);
+    }
+
+    /// <summary>
+    /// Whether the address lies in a prefix attached to one of this computer's interfaces: the home network, also where
+    /// it hands out global IPv6 addresses (a .local name of a dual-stack broker resolves to one). Such traffic does not
+    /// pass a router, so it does not cross the internet.
+    /// </summary>
+    internal static bool IsOnLink(IPAddress ip, IReadOnlyList<OnLinkPrefix> prefixes)
+    {
+        if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
+        var bytes = ip.GetAddressBytes();
+        foreach (var prefix in prefixes)
+        {
+            var network = prefix.Address.IsIPv4MappedToIPv6 ? prefix.Address.MapToIPv4() : prefix.Address;
+            if (network.AddressFamily != ip.AddressFamily || !Plausible(network.AddressFamily, prefix.Length)) continue;
+            var net = network.GetAddressBytes();
+            int full = prefix.Length / 8, rest = prefix.Length % 8;
+            if (!bytes.AsSpan(0, full).SequenceEqual(net.AsSpan(0, full))) continue;
+            if (rest == 0 || ((bytes[full] ^ net[full]) & (0xFF << (8 - rest)) & 0xFF) == 0) return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// A prefix length that describes a local network. A missing or nonsense one (0, which would make every address
+    /// "local", or anything shorter than a large site) is ignored rather than trusted; a full-length one (/32, /128)
+    /// matches only the computer's own address, which is fine.
+    /// </summary>
+    private static bool Plausible(AddressFamily family, int length) => family switch
+    {
+        AddressFamily.InterNetwork => length is >= 16 and <= 32,
+        AddressFamily.InterNetworkV6 => length is >= 48 and <= 128,
+        _ => false,
+    };
+
+    /// <summary>The address and prefix length of one of this computer's interface addresses.</summary>
+    internal readonly record struct OnLinkPrefix(IPAddress Address, int Length);
+
+    /// <summary>The prefixes of the interfaces that are up, loopback aside (it is allowed by its range anyway).</summary>
+    internal static IReadOnlyList<OnLinkPrefix> SystemOnLinkPrefixes()
+    {
+        var result = new List<OnLinkPrefix>();
+        try
+        {
+            foreach (var ni in System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (ni.OperationalStatus != System.Net.NetworkInformation.OperationalStatus.Up
+                    || ni.NetworkInterfaceType == System.Net.NetworkInformation.NetworkInterfaceType.Loopback) continue;
+                foreach (var ua in ni.GetIPProperties().UnicastAddresses)
+                {
+                    // a platform that cannot tell the prefix gives no on-link network: the range check alone decides
+                    try { result.Add(new(ua.Address, ua.PrefixLength)); }
+                    catch (Exception) { }
+                }
+            }
+        }
+        catch (Exception) { } // no interface list: the same
+        return result;
+    }
+
+    /// <summary>
+    /// Whether a login may travel to this address without TLS: this computer (127.0.0.0/8, ::1), a private network
+    /// (10/8, 172.16/12, 192.168/16, fc00::/7), a link-local address (169.254/16, fe80::/10) or Tailscale's range
+    /// (100.64.0.0/10), whose traffic WireGuard already encrypts. Beyond these ranges only the computer's own networks
+    /// (<see cref="IsOnLink"/>) are local; everything else counts as the internet.
+    /// </summary>
+    internal static bool IsPrivateNetwork(IPAddress ip)
+    {
+        // ::ffff:10.0.0.1 is 10.0.0.1 on the wire
+        if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
+        if (IPAddress.IsLoopback(ip)) return true;
+        var b = ip.GetAddressBytes();
+        return ip.AddressFamily switch
+        {
+            AddressFamily.InterNetwork => b[0] == 10 || (b[0] == 172 && (b[1] & 0xF0) == 16) || (b[0] == 192 && b[1] == 168)
+                || (b[0] == 169 && b[1] == 254) || (b[0] == 100 && (b[1] & 0xC0) == 64),
+            AddressFamily.InterNetworkV6 => (b[0] & 0xFE) == 0xFC || ip.IsIPv6LinkLocal,
+            _ => false,
+        };
+    }
+
     internal static MqttClientOptions Options(MqttConfig cfg, string idSuffix, MqttTrust trust)
     {
         var id = ClientIdOf(cfg);
@@ -389,11 +521,24 @@ public sealed class MqttConnection(ConfigStore config, ILogger<MqttConnection> l
         if (cfg.Transport == MqttConfig.WebSocket)
         {
             var name = host.Contains(':') ? $"[{host}]" : host;
-            b.WithWebSocketServer(w => w.WithUri($"{(cfg.Tls ? "wss" : "ws")}://{name}:{cfg.Port}{cfg.WebSocketPath}"));
+            b.WithWebSocketServer(w =>
+            {
+                w.WithUri($"{(cfg.Tls ? "wss" : "ws")}://{name}:{cfg.Port}{cfg.WebSocketPath}");
+                // a login in clear text goes straight to the broker the check above let through: through the system's
+                // HTTP proxy it would reach the proxy first, readable there. Proxy options without an address mean no
+                // proxy at all, not the system's. wss:// may keep the proxy: it only relays a tunnel that TLS seals
+                // end to end, and the certificate check still applies.
+                if (PlainLogin(cfg)) w.WithProxyOptions(new MqttClientWebSocketProxyOptions());
+            });
         }
         else b.WithTcpServer(host, cfg.Port);
         if (cfg.Tls) b.WithTlsOptions(t => t.UseTls().WithCertificateValidationHandler(trust.Validate));
-        return b.Build();
+        var options = b.Build();
+        // fails closed: without those options (the system's proxy) or with a proxy address, a proxy would read the
+        // login, so nothing is sent
+        if (PlainLogin(cfg) && options.ChannelOptions is MqttClientWebSocketOptions ws && ws.ProxyOptions is not { Address: null or "" })
+            throw new MqttFailure(CredentialsNeedTls);
+        return options;
     }
 
     /// <summary>The kind for a connection the broker refused.</summary>

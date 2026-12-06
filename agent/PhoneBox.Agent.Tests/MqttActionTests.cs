@@ -382,7 +382,7 @@ public sealed class MqttActionTests : IDisposable
     }
 
     private static MqttConfig Mqtt(int port, params MqttAction[] actions) =>
-        new() { Enabled = true, Host = "127.0.0.1", Port = port, ClientId = "phonebox-actions", Username = User, Password = Password, Actions = [.. actions] };
+        new() { Enabled = true, Host = "127.0.0.1", Port = port, Tls = false, ClientId = "phonebox-actions", Username = User, Password = Password, Actions = [.. actions] };
 
     [Fact]
     public async Task AnActionIsPublishedAsSetOnTheComputerWithRetainOffAndTheLoginStaysSecret()

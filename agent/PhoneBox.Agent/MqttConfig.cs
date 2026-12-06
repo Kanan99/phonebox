@@ -61,14 +61,21 @@ public sealed class MqttConfig
     public const int MaxSubscriptions = 32;
     public const int MaxActions = 32;
 
+    /// <summary>The usual ports: plain MQTT and MQTT over TLS.</summary>
+    public const int PlainPort = 1883, TlsPort = 8883;
+
     public bool Enabled { get; set; }
     public string? Host { get; set; }
-    public int Port { get; set; } = 1883;
+    /// <summary>
+    /// TLS by default: without it the login and every message cross the network in clear text. A saved file keeps
+    /// what it says (the defaults are written out), so only a new setup gets these.
+    /// </summary>
+    public int Port { get; set; } = TlsPort;
     /// <summary>"tcp" or "websocket".</summary>
     public string Transport { get; set; } = Tcp;
     /// <summary>The path of a WebSocket broker (usually /mqtt).</summary>
     public string WebSocketPath { get; set; } = "/mqtt";
-    public bool Tls { get; set; }
+    public bool Tls { get; set; } = true;
     /// <summary>A broker with its own certificate is trusted through this CA file (PEM or DER)...</summary>
     public string? CaFile { get; set; }
     /// <summary>...or through the SHA-256 fingerprint of its certificate. There is no switch to skip the check.</summary>
@@ -99,7 +106,7 @@ public sealed class MqttConfig
         // when connecting ("config"), instead of being stripped into a host name the user never typed
         var host = c.Host?.Trim() ?? "";
         c.Host = host.Length == 0 ? null : host.Length > 253 ? host[..253] : host;
-        c.Port = c.Port is >= 1 and <= 65535 ? c.Port : 1883;
+        c.Port = c.Port is >= 1 and <= 65535 ? c.Port : c.Tls ? TlsPort : PlainPort;
         c.Transport = string.Equals(c.Transport?.Trim(), WebSocket, StringComparison.OrdinalIgnoreCase) ? WebSocket : Tcp;
         var path = c.WebSocketPath?.Trim() ?? "";
         if (path.Length == 0) path = "/mqtt";

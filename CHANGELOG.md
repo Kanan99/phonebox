@@ -59,6 +59,14 @@
   line, where any user of a Mac or Linux computer could read it (`ps`, `/proc`) while the camera played. ffmpeg reads it
   on its standard input instead, and nothing is written to disk. With ffmpeg older than 5.0 (Ubuntu 22.04's, say)
   ffmpeg picks TCP or UDP itself.
+- Security: MQTT uses TLS on port 8883 for a new setup, and the agent no longer sends a user name and password without
+  TLS (plain TCP or `ws://`) to a broker outside a private network: every address of the broker must be in a private
+  range (this computer, a private or link-local network, or Tailscale's `100.64.0.0/10`) or on the computer's own local
+  network (a prefix of one of its interfaces, such as a home network's global IPv6 `/64`), or the connection is
+  refused before anything is sent, with the new error kind `credentials-need-tls` and a message in Settings. Such a
+  `ws://` login also bypasses the system's HTTP proxy, which would otherwise read it. Switching **Use TLS** moves the port
+  between 1883 and 8883; saved settings keep their TLS choice, and a broker without a login still connects in plain
+  text, with a hint that its traffic is unencrypted. See docs/MQTT.md.
 
 ## 0.10.4 — 2026-11-30
 
