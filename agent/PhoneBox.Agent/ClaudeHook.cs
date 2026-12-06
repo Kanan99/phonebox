@@ -11,9 +11,10 @@ namespace PhoneBox.Agent;
 ///
 /// Claude Code inside WSL reads its hooks from the distro's own ~/.claude/settings.json, so with "Also watch Claude
 /// Code in WSL" on the hooks go there too, in the running distros where Claude Code has been used. They call curl
-/// (not curl.exe), which reaches this agent on 127.0.0.1 when WSL shares the loopback with Windows
+/// (not curl.exe), which reaches this agent's hook TLS port on 127.0.0.1 when WSL shares the loopback with Windows
 /// (networkingMode=mirrored); otherwise curl fails, the hook ends with exit 0, and Claude Code goes on as usual. The
 /// files the hooks went to are remembered (<see cref="WslInstallsPath"/>, see <see cref="WslHookInstalls"/>).
+/// Every hook checks it reaches this agent before it sends anything (<see cref="HookTransport"/>).
 /// </summary>
 public static class ClaudeHook
 {
@@ -386,30 +387,46 @@ public static class ClaudeHook
     // Windows runs curl.exe (the hook may run in PowerShell, where curl is Invoke-WebRequest); WSL, Linux and macOS curl.
     // With a header file the local key goes along, read from it when the hook runs (see LocalAuth). -f: a refusal prints
     // nothing, so the hook falls back as with the agent closed instead of handing Claude Code the error as its answer.
-    internal static string HookCommand(int port, string endpoint, bool windows, string? headerFile = null) =>
-        $"{(windows ? "curl.exe" : "curl")} -s -f --noproxy 127.0.0.1 --max-time 3600 -X POST http://127.0.0.1:{port}{endpoint}"
+    // With a transport curl first makes sure it reaches this agent (a private socket, or TLS to its pinned key) and sends
+    // nothing to another program that took the port (see HookTransport); a failed check also ends in "no answer".
+    internal static string HookCommand(int port, string endpoint, bool windows, string? headerFile = null, HookTransport? transport = null) =>
+        $"{(windows ? "curl.exe" : "curl")} -s -f --noproxy 127.0.0.1 {LocalAuthHooks.CurlTarget(port, endpoint, windows, transport)}"
         + (headerFile is not null && LocalAuthHooks.CurlArg(headerFile, windows) is { } arg ? " " + arg : "")
         + " -H \"Content-Type: application/json\" --data-binary \"@-\"";
 
+    // "|| exit 0": with PhoneBox closed curl fails (exit 7) after every tool call, and Claude Code would show that as a
+    // hook error; a missed withdrawal only leaves the card until the request ends. The same text works in sh, bash and
+    // cmd. Short: the agent answers at once.
+    internal static string ContinuedCommand(int port, bool windows, string? headerFile, HookTransport? transport) =>
+        HookCommand(port, ContinuedEndpoint, windows, headerFile, transport).Replace("--max-time 3600", "--max-time 3") + " || exit 0";
+
+    internal static string StopCommand(int port, bool windows, string? headerFile, HookTransport? transport) =>
+        HookCommand(port, StopEndpoint, windows, headerFile, transport) + " || exit 0";
+
+    /// <summary>The command an install writes for <paramref name="endpoint"/> (any of the Claude Code protocol hooks).</summary>
+    internal static string CommandFor(int port, string endpoint, bool windows, string? headerFile, HookTransport? transport) => endpoint switch
+    {
+        ContinuedEndpoint => ContinuedCommand(port, windows, headerFile, transport),
+        StopEndpoint => StopCommand(port, windows, headerFile, transport),
+        _ => HookCommand(port, endpoint, windows, headerFile, transport),
+    };
+
     // One event that withdraws a card: short (the agent answers at once) and never blocking Claude Code
-    private static void ConfigureContinued(JsonObject hooks, string ev, bool install, int port, bool windows, string? headerFile) =>
+    private static void ConfigureContinued(JsonObject hooks, string ev, bool install, int port, bool windows, string? headerFile, HookTransport? transport) =>
         ConfigureEvent(hooks, ev, ContinuedEndpoint, install, new JsonObject
         {
             ["type"] = "command",
-            // "|| exit 0": with PhoneBox closed curl fails (exit 7) after every tool call, and Claude Code would show
-            // that as a hook error; a missed withdrawal only leaves the card until the request ends. The same text
-            // works in sh, bash and cmd.
-            ["command"] = HookCommand(port, ContinuedEndpoint, windows, headerFile).Replace("--max-time 3600", "--max-time 3") + " || exit 0",
+            ["command"] = ContinuedCommand(port, windows, headerFile, transport),
             ["timeout"] = 10,
         });
 
     // The reply hook waits as long as a permission card does. It is installed whatever the switch says: with Reply from
     // the phone off the agent answers at once, so turning the switch on needs no new Install
-    private static void ConfigureStop(JsonObject hooks, bool install, int port, int timeoutSec, bool windows, string? headerFile) =>
+    private static void ConfigureStop(JsonObject hooks, bool install, int port, int timeoutSec, bool windows, string? headerFile, HookTransport? transport) =>
         ConfigureEvent(hooks, "Stop", StopEndpoint, install, new JsonObject
         {
             ["type"] = "command",
-            ["command"] = HookCommand(port, StopEndpoint, windows, headerFile) + " || exit 0",
+            ["command"] = StopCommand(port, windows, headerFile, transport),
             ["timeout"] = Math.Clamp(timeoutSec, 10, 3600) + 15,
         });
 
@@ -535,17 +552,19 @@ public static class ClaudeHook
     /// </summary>
     public static string? ConfigureAll(bool install, int port, ClaudeConfig c) =>
         ConfigureAll(install, port, c.TimeoutSec, c.ExtraCredentialDirs, c.WatchWsl, SettingsPath, () => WslHomes.Running(), WslInstallsPath,
-            headerFile: LocalAuth.HookHeaderFile);
+            headerFile: LocalAuth.HookHeaderFile, transport: HookTransport.Current);
 
     /// <param name="headerFile">The local key's header file the hooks read; inside a distro as WSL sees it (/mnt/c/…).</param>
+    /// <param name="transport">How the hooks reach the agent; a distro's use TLS (it cannot open a Windows socket).</param>
     internal static string? ConfigureAll(bool install, int port, int timeoutSec, IEnumerable<ClaudeCredentialDir>? extra, bool wsl,
         string main, Func<IReadOnlyList<WslHomes.Entry>> running, string installsPath, Func<IReadOnlyList<string>, string?>? restrict = null,
-        string? headerFile = null) =>
+        string? headerFile = null, HookTransport? transport = null) =>
         WslHookInstalls.ConfigureAll(install, wsl, running, installsPath, ".claude", "settings.json",
             // every file is tried, so one broken settings.json doesn't leave the others without the hook
-            native: () => SettingsPaths(extra, main).Select(p => Configure(install, port, timeoutSec, p, Endpoint, headerFile: headerFile)).ToList().FirstOrDefault(e => e is not null),
+            native: () => SettingsPaths(extra, main).Select(p => Configure(install, port, timeoutSec, p, Endpoint, headerFile: headerFile, transport: transport))
+                .ToList().FirstOrDefault(e => e is not null),
             inDistro: (path, home, wrote) => Configure(install, port, timeoutSec, path, Endpoint, windows: false, reachable: home, wrote: wrote,
-                headerFile: LocalAuthHooks.WslPath(headerFile)),
+                headerFile: LocalAuthHooks.WslPath(headerFile), transport: transport?.WithoutSocket()),
             restrict: restrict);
 
     internal static string? Configure(bool install, int port, int timeoutSec, string path)
@@ -559,7 +578,7 @@ public static class ClaudeHook
     /// written: the backup, then the file itself.
     /// </summary>
     internal static string? Configure(bool install, int port, int timeoutSec, string path, string endpoint, bool? windows = null,
-        string? reachable = null, Action<string>? wrote = null, string? headerFile = null)
+        string? reachable = null, Action<string>? wrote = null, string? headerFile = null, HookTransport? transport = null)
     {
         var win = windows ?? OperatingSystem.IsWindows();
         try
@@ -615,7 +634,7 @@ public static class ClaudeHook
                     ["hooks"] = new JsonArray(new JsonObject
                     {
                         ["type"] = "command",
-                        ["command"] = HookCommand(port, endpoint, win, headerFile),
+                        ["command"] = HookCommand(port, endpoint, win, headerFile, transport),
                         ["timeout"] = Math.Clamp(timeoutSec, 10, 3600) + 15,
                     }),
                 });
@@ -627,8 +646,8 @@ public static class ClaudeHook
             // only Claude Code's own hook gets the events that withdraw a card answered on the computer
             if (endpoint == Endpoint)
             {
-                foreach (var ev in ContinuedEvents) ConfigureContinued(hooks, ev, install, port, win, headerFile);
-                ConfigureStop(hooks, install, port, timeoutSec, win, headerFile);
+                foreach (var ev in ContinuedEvents) ConfigureContinued(hooks, ev, install, port, win, headerFile, transport);
+                ConfigureStop(hooks, install, port, timeoutSec, win, headerFile, transport);
             }
             if (hooks.Count > 0)
             {

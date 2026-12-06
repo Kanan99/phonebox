@@ -40,6 +40,25 @@ fills (403). This keeps other users of the computer, sandboxed apps and containe
 the loopback away from the settings' secrets, commands and prompts; programs running as your own user can read the key,
 as they can read `config.json`.
 
+The coding-agent hooks (Claude Code, Codex, WorkBuddy, Cursor, Pi) make sure they reach this PhoneBox before they send the
+key or the tool call, because any program, another user's included, can listen on `127.0.0.1:8765` while PhoneBox is
+not running, and an answer from it would allow or rewrite the call. On Linux and macOS they use a Unix socket instead of
+the port, `run/agent.sock` in the config folder (`agent-<port>.sock` for another `--port`), in a `run` folder that must
+be the user's own and `0700` (PhoneBox makes it so, and refuses a folder that is a link, not private, or not the user's;
+a config folder the group may write to, as umask 002 makes them, is closed first, and one that cannot be closed is
+refused); no other user can create or open a file there, and a socket file left by a crash is replaced at the next
+start. When no socket can be made, the hooks use TLS as on Windows. On Windows, and for hooks in WSL that reach the Windows agent, they use HTTPS on
+a loopback port of their own (the local port plus two, `8767`, one more if that is the Wi-Fi port, the next free one if another program holds it;
+any port is as safe, as the pin proves the agent) with the agent's
+certificate, and pin its public key (`curl -k --pinnedpubkey sha256//…`: `-k` skips only the certificate authority, the
+pin is checked anyway, before anything is sent); a program on that port has no private key to complete the handshake
+with. curl.exe in Windows supports the pin from 7.58.1 (Windows 10 first shipped 7.55.1; updated Windows has 8.x), and an
+older one fails without sending anything. Cursor's Windows hook (PowerShell) posts with curl.exe for the same reason,
+and the Pi extension pins the key in Node or connects to the socket. Either listener serves only `POST /api/hooks/…`
+with the local key, nothing else and nothing from a browser. A hook that cannot reach the agent this way prints nothing
+and the coding agent asks in its own window, as with PhoneBox closed. Hooks installed by earlier versions are rewritten
+at the next start (in a WSL distro once it runs).
+
 Do not put a proxy in front of the local port to reach it from another device. A proxy that serves it on the network
 gives every device there the settings page and, with a signed-in browser or a key it adds itself, everything behind it,
 so anyone on that network can add a command widget that runs any command; a proxy that also marks itself as the phone

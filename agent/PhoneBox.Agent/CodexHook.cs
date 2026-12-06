@@ -46,11 +46,11 @@ public static class CodexHook
     {
         // a hook (re)installed or removed by the user: the note about PhoneBox's own change is answered
         SetRetrust(false);
-        return ClaudeHook.Configure(install, port, timeoutSec, HooksPath, Endpoint, headerFile: LocalAuth.HookHeaderFile);
+        return ClaudeHook.Configure(install, port, timeoutSec, HooksPath, Endpoint, headerFile: LocalAuth.HookHeaderFile, transport: HookTransport.Current);
     }
 
     internal static bool Installed(string path) => ClaudeHook.Installed(path, Endpoint);
 
-    internal static string? Configure(bool install, int port, int timeoutSec, string path, string? headerFile = null) =>
-        ClaudeHook.Configure(install, port, timeoutSec, path, Endpoint, headerFile: headerFile);
+    internal static string? Configure(bool install, int port, int timeoutSec, string path, string? headerFile = null, HookTransport? transport = null) =>
+        ClaudeHook.Configure(install, port, timeoutSec, path, Endpoint, headerFile: headerFile, transport: transport);
 }

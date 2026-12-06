@@ -84,7 +84,7 @@ public static class PiHook
         string? error = null;
         foreach (var t in targets.Where(t => t.Exists))
         {
-            var e = Configure(install, port, timeoutSec, t.Path, t.Label, LocalAuth.HookHeaderFile);
+            var e = Configure(install, port, timeoutSec, t.Path, t.Label, LocalAuth.HookHeaderFile, HookTransport.Current);
             if (e is not null) error ??= e;
         }
         return error;
@@ -92,8 +92,10 @@ public static class PiHook
 
     /// <summary>Writes (or deletes) the extension file at <paramref name="path"/>: <paramref name="source"/> is the label
     /// the phone card carries, so Pi's and Gentle Shell's prompts stay apart. <paramref name="headerFile"/> is the local
-    /// key's header file the extension reads (see <see cref="LocalAuth"/>).</summary>
-    internal static string? Configure(bool install, int port, int timeoutSec, string path, string source, string? headerFile = null)
+    /// key's header file the extension reads (see <see cref="LocalAuth"/>), <paramref name="transport"/> how it reaches the
+    /// agent (see <see cref="HookTransport"/>).</summary>
+    internal static string? Configure(bool install, int port, int timeoutSec, string path, string source, string? headerFile = null,
+        HookTransport? transport = null)
     {
         try
         {
@@ -112,7 +114,7 @@ public static class PiHook
             var temp = Path.Combine(Path.GetDirectoryName(path)!, "." + Path.GetFileName(path) + ".tmp");
             try
             {
-                AppPaths.WriteAllTextPrivate(temp, ExtensionText(port, timeoutSec, source, headerFile));
+                AppPaths.WriteAllTextPrivate(temp, ExtensionText(port, timeoutSec, source, headerFile, transport));
                 File.Move(temp, path, overwrite: true);
             }
             finally { if (File.Exists(temp)) File.Delete(temp); }
@@ -125,7 +127,7 @@ public static class PiHook
     /// The Pi extension, written with the port and the seconds to answer it was installed with (the settings page says
     /// so). Its tool list is here rather than in the agent: a tool call that is not dangerous never makes a request.
     /// </summary>
-    internal static string ExtensionText(int port, int timeoutSec, string source, string? headerFile = null) => $$"""
+    internal static string ExtensionText(int port, int timeoutSec, string source, string? headerFile = null, HookTransport? transport = null) => $$"""
 {{Marker}}
 // PhoneBox: ask on the phone before {{source}} runs a tool that changes something on this computer.
 // Installed from PhoneBox's settings page; "Remove hook" there deletes this file.
@@ -136,31 +138,60 @@ const PHONEBOX_SOURCE = "{{source}}";
 const PHONEBOX_TIMEOUT_MS = {{Math.Clamp(timeoutSec, 10, 3600) + 5}} * 1000;
 // PhoneBox's local key, as a header line, read for each request: a new key needs no new install
 {{HeaderFileLine(headerFile)}}
+// How the request reaches PhoneBox, so it never goes to another program that took the port while PhoneBox was down:
+// its private socket (in a folder only this user can enter), or TLS to its port for hooks, on to the request only once
+// the certificate's key is PhoneBox's own (the pin). Neither set: plainly to the port above.
+{{TransportLines(transport)}}
 // Pi's own tool names, mapped to the names the phone card shows. Reading is left alone.
 const PHONEBOX_TOOLS: Record<string, string> = { bash: "Bash", write: "Write", edit: "Edit" };
 // only the names above are dangerous: a name that merely exists on every object (toString, constructor) is not
 // node:http rather than fetch: fetch goes through HTTP_PROXY when the runtime honours it, and a proxy must never see
 // the command, the path or the file content this request carries. A loopback connection is made directly.
 import http from "node:http";
+import tls from "node:tls";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 
-function askPhoneBox(body: string, signal: AbortSignal): Promise<any> {
+// the TLS connection to PhoneBox, once its certificate's public key hashes to the pin; nothing is written before that
+function connectPinned(signal: AbortSignal): Promise<any> {
   return new Promise((resolve, reject) => {
-    // host, port and path spelled out with a private Agent: no proxy is consulted, whatever the environment says
-    const target = new URL(PHONEBOX_ENDPOINT);
-    const headers: Record<string, string | number> = { "content-type": "application/json", "content-length": Buffer.byteLength(body) };
-    // a file that cannot be read rejects here, and the tool call goes on as with PhoneBox closed
-    if (PHONEBOX_LOCAL_AUTH) {
-      const line = readFileSync(PHONEBOX_LOCAL_AUTH, "utf8");
-      headers["{{LocalAuth.Header.ToLowerInvariant()}}"] = line.slice(line.indexOf(":") + 1).trim();
-    }
+    // the pin, not a certificate authority, says who answers: the agent's certificate is its own, self-signed
+    const socket = tls.connect({ host: "127.0.0.1", port: PHONEBOX_TLS!.port, rejectUnauthorized: false, ALPNProtocols: ["http/1.1"] });
+    const fail = (e: any) => { socket.destroy(); reject(e); };
+    const abort = () => fail(signal.reason ?? new Error("aborted"));
+    if (signal.aborted) return abort();
+    signal.addEventListener("abort", abort, { once: true });
+    socket.once("error", fail);
+    socket.once("secureConnect", () => {
+      signal.removeEventListener("abort", abort);
+      socket.off("error", fail);
+      const cert = socket.getPeerX509Certificate();
+      const pin = cert ? createHash("sha256").update(cert.publicKey.export({ type: "spki", format: "der" })).digest("base64") : "";
+      if (pin === PHONEBOX_TLS!.pin) resolve(socket);
+      else fail(new Error("not PhoneBox's certificate"));
+    });
+  });
+}
+
+async function askPhoneBox(body: string, signal: AbortSignal): Promise<any> {
+  const target = new URL(PHONEBOX_ENDPOINT);
+  const headers: Record<string, string | number> = { "content-type": "application/json", "content-length": Buffer.byteLength(body) };
+  // a file that cannot be read rejects here, and the tool call goes on as with PhoneBox closed
+  if (PHONEBOX_LOCAL_AUTH) {
+    const line = readFileSync(PHONEBOX_LOCAL_AUTH, "utf8");
+    headers["{{LocalAuth.Header.ToLowerInvariant()}}"] = line.slice(line.indexOf(":") + 1).trim();
+  }
+  const pinned = PHONEBOX_TLS ? await connectPinned(signal) : undefined;
+  return new Promise((resolve, reject) => {
     const req = http.request({
+      // the URL names PhoneBox's local port (sent as Host); the connection is the socket or the pinned one
       host: target.hostname,
       port: target.port,
       path: target.pathname,
       method: "POST",
       headers,
-      agent: new http.Agent(),
+      // a connection made here, or a private Agent: no proxy is consulted, whatever the environment says
+      ...(pinned ? { createConnection: () => pinned } : { agent: new http.Agent(), socketPath: PHONEBOX_SOCKET ?? undefined }),
       signal,
     }, (res) => {
       let raw = "";
@@ -205,6 +236,17 @@ export default function (pi: any) {
     /// <summary>The extension's line naming the local key's header file (null: none, and it sends no key).</summary>
     internal static string HeaderFileLine(string? headerFile) =>
         $"const PHONEBOX_LOCAL_AUTH: string | null = {(headerFile is null ? "null" : JsonSerializer.Serialize(headerFile))};";
+
+    /// <summary>
+    /// The extension's lines saying how it reaches the agent (see <see cref="HookTransport"/>): the socket, or the TLS port
+    /// and the pin of the agent's key. Pi runs natively wherever it runs, so it takes the socket where there is one.
+    /// </summary>
+    internal static string TransportLines(HookTransport? transport)
+    {
+        var socket = transport?.Socket is { } s ? JsonSerializer.Serialize(s) : "null";
+        var tls = transport is null || transport.Socket is not null ? "null" : JsonSerializer.Serialize(new { port = transport.TlsPort, pin = transport.Pin });
+        return $"const PHONEBOX_SOCKET: string | null = {socket};\nconst PHONEBOX_TLS: {{ port: number; pin: string }} | null = {tls};";
+    }
 
     /// <summary>
     /// One Pi tool call the extension sent. The phone shows it under Pi's or Gentle Shell's own label, and only a Deny

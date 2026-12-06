@@ -304,8 +304,8 @@ public sealed class LocalAuthTests : IDisposable
     [Fact]
     public void PowerShellDoublesEveryKindOfSingleQuote()
     {
-        var arg = LocalAuthHooks.PowerShellArg("C:\\Users\\O'Neil \u2018x\u2019 \u201Ay\u201B\\local-auth.header");
-        Assert.Contains("-LiteralPath 'C:\\Users\\O''Neil \u2018\u2018x\u2019\u2019 \u201A\u201Ay\u201B\u201B\\local-auth.header'", arg);
+        var arg = LocalAuthHooks.PowerShellQuote("@C:\\Users\\O'Neil \u2018x\u2019 \u201Ay\u201B\\$x%A%\\local-auth.header");
+        Assert.Equal("'@C:\\Users\\O''Neil \u2018\u2018x\u2019\u2019 \u201A\u201Ay\u201B\u201B\\$x%A%\\local-auth.header'", arg);
     }
 
     [Fact]
@@ -387,14 +387,14 @@ public sealed class LocalAuthTests : IDisposable
         const string url = "http://127.0.0.1:18765" + ClaudeHook.Endpoint;
         // as 0.10.4 wrote them: no -f, so a 401's body was printed as the hook's answer
         var old = "curl -s --noproxy 127.0.0.1 --max-time 3600 -X POST " + url + " -H \"Content-Type: application/json\" --data-binary \"@-\"";
-        var upgraded = LocalAuthHooks.Upgrade(old, url, "/k/local-auth.header");
+        var upgraded = LocalAuthHooks.Upgrade(old, 18765, ClaudeHook.Endpoint, "/k/local-auth.header");
         Assert.Equal(ClaudeHook.HookCommand(18765, ClaudeHook.Endpoint, windows: false, "/k/local-auth.header"), upgraded);
         Assert.StartsWith("curl -s -f ", upgraded);
-        Assert.Null(LocalAuthHooks.Upgrade(upgraded!, url, "/k/local-auth.header"));
+        Assert.Null(LocalAuthHooks.Upgrade(upgraded!, 18765, ClaudeHook.Endpoint, "/k/local-auth.header"));
         // a Windows path the shells would change: only -f is added
         var windows = old.Replace("curl -s", "curl.exe -s");
         Assert.Equal(ClaudeHook.HookCommand(18765, ClaudeHook.Endpoint, windows: true),
-            LocalAuthHooks.Upgrade(windows, url, @"C:\Users\Jo$hn\local-auth.header"));
+            LocalAuthHooks.Upgrade(windows, 18765, ClaudeHook.Endpoint, @"C:\Users\Jo$hn\local-auth.header"));
     }
 
     [Fact]
@@ -403,13 +403,13 @@ public sealed class LocalAuthTests : IDisposable
         const string url = "http://127.0.0.1:18765" + ClaudeHook.Endpoint;
         var before = ClaudeHook.HookCommand(18765, ClaudeHook.Endpoint, windows: false, "/old/it's here/local-auth.header");
         Assert.Equal(ClaudeHook.HookCommand(18765, ClaudeHook.Endpoint, windows: false, "/new/local-auth.header"),
-            LocalAuthHooks.Upgrade(before, url, "/new/local-auth.header"));
+            LocalAuthHooks.Upgrade(before, 18765, ClaudeHook.Endpoint, "/new/local-auth.header"));
         var windows = ClaudeHook.HookCommand(18765, ClaudeHook.Endpoint, windows: true, @"C:\old\local-auth.header");
         Assert.Equal(ClaudeHook.HookCommand(18765, ClaudeHook.Endpoint, windows: true, @"C:\new\local-auth.header"),
-            LocalAuthHooks.Upgrade(windows, url, @"C:\new\local-auth.header"));
-        Assert.Null(LocalAuthHooks.Upgrade(ClaudeHook.HookCommand(18765, ClaudeHook.Endpoint, false, "/new/local-auth.header"), url, "/new/local-auth.header"));
+            LocalAuthHooks.Upgrade(windows, 18765, ClaudeHook.Endpoint, @"C:\new\local-auth.header"));
+        Assert.Null(LocalAuthHooks.Upgrade(ClaudeHook.HookCommand(18765, ClaudeHook.Endpoint, false, "/new/local-auth.header"), 18765, ClaudeHook.Endpoint, "/new/local-auth.header"));
         // not a command this knows: left alone
-        Assert.Null(LocalAuthHooks.Upgrade("python3 notify.py " + url, url, "/new/local-auth.header"));
+        Assert.Null(LocalAuthHooks.Upgrade("python3 notify.py " + url, 18765, ClaudeHook.Endpoint, "/new/local-auth.header"));
     }
 
     [Fact]

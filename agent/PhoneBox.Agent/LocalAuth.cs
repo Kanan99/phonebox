@@ -18,7 +18,8 @@ namespace PhoneBox.Agent;
 /// <list type="bullet">
 /// <item>The key is 32 random bytes in <c>local-key</c> next to the config file in use (owner-only), so a <c>--config</c>
 /// test instance has its own. <c>local-auth.header</c> beside it holds the same key as a header line, for
-/// <c>curl -H @file</c>: the coding-agent hooks send it that way, and read the file when they run.</item>
+/// <c>curl -H @file</c>: the coding-agent hooks send it that way, and read the file when they run, but only to an agent
+/// they know is this one (<see cref="HookTransport"/>), never to whatever answers on the port.</item>
 /// <item>A browser signs in once: a login link (<c>/?k=…</c>, signed with the key, ten minutes, once) or the key typed into
 /// the page starts a session. Its token is handed to the page's script in the login answer (a link's redirect carries only
 /// a one-time <c>#c=</c> code the page trades for it), which keeps it in the origin's own storage and sends it as
@@ -419,7 +420,32 @@ public sealed class LocalAuth
             ctx.Items[SessionEndItem] = EndOf(session);
             return true;
         }
-        return ctx.Request.Headers.TryGetValue(Header, out var given) && given.Count == 1 && Same(given.ToString(), _key);
+        return KeyCarried(ctx);
+    }
+
+    // the local key itself, in its header (never a session)
+    private bool KeyCarried(HttpContext ctx) =>
+        ctx.Request.Headers.TryGetValue(Header, out var given) && given.Count == 1 && Same(given.ToString(), _key);
+
+    /// <summary>
+    /// The gate of the hooks' own listeners (<see cref="HookTransport"/>: the Unix socket, the TLS port): only a POST to
+    /// /api/hooks/…, with the local key. Reaching the socket already proves the caller is this user; the key is asked
+    /// for all the same, so a mistake in the folder's permissions alone opens nothing. A browser's request (an Origin)
+    /// is refused: no page has a reason to call these. True when the request may go on; otherwise it was answered here,
+    /// with an empty body, so a hook prints nothing and its agent goes on as without PhoneBox.
+    /// </summary>
+    internal bool AdmitHook(HttpContext ctx)
+    {
+        var req = ctx.Request;
+        ctx.Response.Headers.CacheControl = "no-store";
+        if (!HttpMethods.IsPost(req.Method) || !req.Path.StartsWithSegments("/api/hooks") || req.Headers.ContainsKey("Origin"))
+        {
+            ctx.Response.StatusCode = StatusCodes.Status404NotFound;
+            return false;
+        }
+        if (KeyCarried(ctx)) return true;
+        ctx.Response.StatusCode = StatusCodes.Status401Unauthorized;
+        return false;
     }
 
     // the hash of the live session the request carries, or null
@@ -715,9 +741,11 @@ public sealed class LocalAuth
 }
 
 /// <summary>
-/// The coding-agent hooks and the local key: the commands they run send <see cref="LocalAuth.Header"/> from the header
-/// file, read when they run, so a new key needs no new install. Hooks installed by older versions send none; at start the
-/// agent adds it to its own entries (<see cref="Migrate"/>).
+/// The coding-agent hooks' commands. They send <see cref="LocalAuth.Header"/> from the header file, read when they run (so
+/// a new key needs no new install), and they reach the agent only through <see cref="HookTransport"/> (a private Unix
+/// socket, or TLS to a pinned key), which shows it is this PhoneBox before the key or the request leaves the hook. Hooks
+/// installed by older versions post plainly to the local port, some without the key; at start the agent writes its own
+/// entries anew, as an install would (<see cref="Migrate"/>).
 /// </summary>
 internal static class LocalAuthHooks
 {
@@ -729,27 +757,42 @@ internal static class LocalAuthHooks
     /// </summary>
     internal static string? CurlArg(string headerFile, bool windows) => windows
         ? headerFile.IndexOfAny(['$', '`', '%', '"']) >= 0 ? null : $"-H \"@{headerFile}\""
-        : $"-H '@{headerFile.Replace("'", "'\\''")}'";
+        : $"-H {ShQuote("@" + headerFile)}";
+
+    /// <summary>One word for sh: single quotes, a ' inside written as '\''.</summary>
+    internal static string ShQuote(string text) => "'" + text.Replace("'", "'\\''") + "'";
 
     /// <summary>
-    /// Invoke-WebRequest's header, read from the file when the hook runs (a failed read is caught like a failed post). In a
-    /// single-quoted PowerShell string the typographic quotes ‘ ’ ‚ ‛ end it too, so they are doubled like '.
+    /// One literal PowerShell string. In a single-quoted string the typographic quotes ‘ ’ ‚ ‛ end it too, so they are
+    /// doubled like '. PowerShell expands nothing in it ($, `, %), so every Windows path can be written this way.
     /// </summary>
-    internal static string PowerShellArg(string headerFile) =>
-        $"-Headers @{{ '{LocalAuth.Header}' = ((Get-Content -Raw -LiteralPath '{Regex.Replace(headerFile, "['\u2018-\u201B]", "$0$0")}') -split ':', 2)[1].Trim() }}";
+    internal static string PowerShellQuote(string text) => "'" + Regex.Replace(text, "['\u2018-\u201B]", "$0$0") + "'";
 
     /// <summary>
-    /// Whether one of our hook entries is of this version: it reads the header file (or cannot, see
-    /// <see cref="CurlArg"/>). Always true when no header file is in use (tests that do not ask for one). An older entry
-    /// counts as not installed, so the settings page offers Install, which writes it anew.
+    /// curl's connection options, its time limit and the URL of a hook, from the connection options on. The URL always
+    /// names the local port, which tells whose hook it is; <paramref name="transport"/> (null only in tests that do not ask
+    /// for one) makes curl connect through the socket or to the pinned TLS port instead.
     /// </summary>
-    internal static bool Current(JsonNode? hook) => Current(hook, LocalAuth.HookHeaderFile);
+    internal static string CurlTarget(int port, string endpoint, bool windows, HookTransport? transport) =>
+        (transport is null ? "" : transport.CurlArgs(port, windows) + " ")
+        + $"--max-time 3600 -X POST {transport?.Scheme(windows) ?? "http"}://127.0.0.1:{port}{endpoint}";
 
-    internal static bool Current(JsonNode? hook, string? headerFile) =>
-        headerFile is not { } header
-        || hook is not JsonObject o || o["command"] is not JsonValue v || !v.TryGetValue<string>(out var command)
-        || command.Contains(LocalAuth.HeaderFileName, StringComparison.Ordinal)
-        || (command.StartsWith("curl.exe", StringComparison.Ordinal) && CurlArg(header, windows: true) is null);
+    /// <summary>
+    /// Whether one of our hook entries is of this version: it reads the header file (or cannot, see <see cref="CurlArg"/>)
+    /// and connects the way the agent serves hooks now. Always true when no header file is in use (tests that do not ask
+    /// for one). An older entry counts as not installed, so the settings page offers Install, which writes it anew.
+    /// </summary>
+    internal static bool Current(JsonNode? hook) => Current(hook, LocalAuth.HookHeaderFile, HookTransport.Current);
+
+    internal static bool Current(JsonNode? hook, string? headerFile, HookTransport? transport = null)
+    {
+        if (headerFile is null || hook is not JsonObject o || o["command"] is not JsonValue v || !v.TryGetValue<string>(out var command))
+            return true;
+        var keyed = command.Contains(LocalAuth.HeaderFileName, StringComparison.Ordinal)
+            || (command.StartsWith("curl.exe", StringComparison.Ordinal) && CurlArg(headerFile, windows: true) is null);
+        return keyed && (transport is null
+            || command.Contains(transport.Marker(command.Contains("curl.exe", StringComparison.Ordinal)), StringComparison.Ordinal));
+    }
 
     /// <summary>
     /// The header file as a hook inside WSL sees it: C:\Users\… is /mnt/c/Users/… there (WSL's default mount). Null for a
@@ -761,39 +804,28 @@ internal static class LocalAuthHooks
         return "/mnt/" + char.ToLowerInvariant(p[0]) + p[2..].Replace('\\', '/');
     }
 
-    // our own arguments, as any version wrote them, so a moved header file is replaced rather than added twice
-    private static readonly Regex OldCurlArg = new(@" -H (?:""@[^""]*local-auth\.header""|'@(?:[^']|'\\'')*local-auth\.header')");
-    private static readonly Regex OldPowerShellArg = new(@" -Headers @\{ '" + LocalAuth.Header + @"' = .*?\.Trim\(\) \}");
-
-    // curl -f: a refusal (401) prints nothing and fails, so the hook falls back as with the agent closed; without it the
-    // error's body was printed as the hook's answer
-    private static readonly Regex CurlWithoutFail = new(@"^(curl(?:\.exe)? -s) (?!-f )");
-
     /// <summary>
-    /// The command of one of our hook entries for <paramref name="url"/>, sending the header from
-    /// <paramref name="headerFile"/> and failing on a refusal; null when it already does, or when it is not a command this
-    /// knows how to change. The result is the text a fresh install writes.
+    /// The command a fresh install writes for one of our entries on <paramref name="endpoint"/> of <paramref name="port"/>,
+    /// in the same form (curl, curl.exe, or Cursor's PowerShell); null when the entry is already that, or is not a command
+    /// PhoneBox writes (the user's own script that calls the URL). The whole command is written anew rather than patched,
+    /// so nothing an older version put around the connection (a plain URL, no -f) survives.
     /// </summary>
-    internal static string? Upgrade(string command, string url, string headerFile)
+    internal static string? Upgrade(string command, int port, string endpoint, string headerFile, HookTransport? transport = null)
     {
-        if (command.Contains("Invoke-WebRequest", StringComparison.Ordinal))
+        string fresh;
+        if (endpoint == CursorHook.Endpoint)
         {
-            var arg = PowerShellArg(headerFile);
-            if (command.Contains(arg, StringComparison.Ordinal)) return null;
-            var stripped = OldPowerShellArg.Replace(command, "");
-            var at = stripped.IndexOf($"-Uri '{url}'", StringComparison.Ordinal);
-            if (at < 0) return null;
-            at += $"-Uri '{url}'".Length;
-            return stripped[..at] + " " + arg + stripped[at..];
+            // the Windows hook is PowerShell (with Invoke-WebRequest before, curl.exe now); in WSL, Linux and macOS it is curl
+            var powerShell = command.StartsWith("$ProgressPreference", StringComparison.Ordinal) || command.Contains("Invoke-WebRequest", StringComparison.Ordinal);
+            if (!powerShell && !command.StartsWith("curl ", StringComparison.Ordinal)) return null;
+            fresh = CursorHook.HookCommand(port, powerShell, headerFile, transport);
         }
-        if (!command.StartsWith("curl", StringComparison.Ordinal)) return null;
-        var curl = CurlArg(headerFile, command.StartsWith("curl.exe", StringComparison.Ordinal));
-        var plain = CurlWithoutFail.Replace(OldCurlArg.Replace(command, ""), "$1 -f ");
-        var i = plain.IndexOf(url + " ", StringComparison.Ordinal);
-        if (i < 0) return null;
-        i += url.Length;
-        var upgraded = curl is null ? plain : plain[..i] + " " + curl + plain[i..];
-        return upgraded == command ? null : upgraded;
+        else
+        {
+            if (!command.StartsWith("curl ", StringComparison.Ordinal) && !command.StartsWith("curl.exe ", StringComparison.Ordinal)) return null;
+            fresh = ClaudeHook.CommandFor(port, endpoint, command.StartsWith("curl.exe", StringComparison.Ordinal), headerFile, transport);
+        }
+        return fresh == command ? null : fresh;
     }
 
     // every endpoint a hook command of PhoneBox posts to
@@ -801,11 +833,12 @@ internal static class LocalAuthHooks
         [ClaudeHook.Endpoint, ClaudeHook.ContinuedEndpoint, ClaudeHook.StopEndpoint, CodexHook.Endpoint, WorkBuddyHook.Endpoint, CursorHook.Endpoint];
 
     /// <summary>
-    /// Adds the key to PhoneBox's entries for this port in one hooks file (Claude Code, Codex and WorkBuddy settings,
-    /// Cursor's hooks.json): only the command text of those entries changes, nothing else in the file. Entries for another
-    /// port belong to another PhoneBox (a test instance) and stay. True when the file was written.
+    /// Writes PhoneBox's entries for this port in one hooks file (Claude Code, Codex and WorkBuddy settings, Cursor's
+    /// hooks.json) as a fresh install would: with the key and through <paramref name="transport"/>. Only the command text
+    /// of those entries changes, nothing else in the file. Entries for another port belong to another PhoneBox (a test
+    /// instance) and stay. True when the file was written.
     /// </summary>
-    internal static bool MigrateJson(string path, int port, string headerFile, Action<string>? wrote = null)
+    internal static bool MigrateJson(string path, int port, string headerFile, HookTransport? transport = null, Action<string>? wrote = null)
     {
         string text;
         try { text = File.ReadAllText(path); }
@@ -819,9 +852,9 @@ internal static class LocalAuthHooks
             var command = hook["command"]!.GetValue<string>();
             foreach (var endpoint in Endpoints)
             {
-                var url = $"http://127.0.0.1:{port}{endpoint}";
-                if (!ClaudeHook.IsOurs(hook, endpoint) || !command.Contains(url, StringComparison.Ordinal)) continue;
-                if (Upgrade(command, url, headerFile) is { } upgraded) { hook["command"] = upgraded; changed = true; }
+                // without the scheme: http before, https for a hook that uses TLS
+                if (!ClaudeHook.IsOurs(hook, endpoint) || !command.Contains($"127.0.0.1:{port}{endpoint}", StringComparison.Ordinal)) continue;
+                if (Upgrade(command, port, endpoint, headerFile, transport) is { } upgraded) { hook["command"] = upgraded; changed = true; }
                 break;
             }
         }
@@ -858,36 +891,37 @@ internal static class LocalAuthHooks
     }
 
     /// <summary>
-    /// Rewrites PhoneBox's Pi extension for this port when it does not read the key yet, with the seconds and the label it
-    /// was installed with. True when the file was written.
+    /// Rewrites PhoneBox's Pi extension for this port when it does not read the key or does not connect through
+    /// <paramref name="transport"/> yet, with the seconds and the label it was installed with. True when the file was written.
     /// </summary>
-    internal static bool MigratePi(string path, int port, string headerFile)
+    internal static bool MigratePi(string path, int port, string headerFile, HookTransport? transport = null)
     {
         if (!PiHook.Installed(path)) return false;
         var text = File.ReadAllText(path);
         if (!text.Contains($"\"http://127.0.0.1:{port}{PiHook.Endpoint}\"", StringComparison.Ordinal)
-            || text.Contains(PiHook.HeaderFileLine(headerFile), StringComparison.Ordinal)) return false;
+            || (text.Contains(PiHook.HeaderFileLine(headerFile), StringComparison.Ordinal) && text.Contains(PiHook.TransportLines(transport), StringComparison.Ordinal)))
+            return false;
         var seconds = Regex.Match(text, @"PHONEBOX_TIMEOUT_MS = (\d+) \* 1000") is { Success: true } m && int.TryParse(m.Groups[1].Value, out var s) ? s - 5 : 60;
         var source = text.Contains($"PHONEBOX_SOURCE = \"{PiHook.GentleShellSource}\"", StringComparison.Ordinal) ? PiHook.GentleShellSource : PiHook.PiSource;
-        if (PiHook.Configure(true, port, seconds, path, source, headerFile) is { } error) throw new IOException(error);
+        if (PiHook.Configure(true, port, seconds, path, source, headerFile, transport) is { } error) throw new IOException(error);
         return true;
     }
 
     internal static readonly TimeSpan RetryEvery = TimeSpan.FromMinutes(5);
 
     /// <summary>
-    /// From the start, off the request path: every installed hook of this agent's port gets the key (Claude Code, also in
-    /// its extra folders and the WSL distros it went to, Codex, WorkBuddy, Cursor, Pi). A WSL distro that is not running
-    /// is not started for it: it is looked at again every few minutes until each one was seen running. Each file written
-    /// is logged; a file that cannot be read or written is logged once and skipped, never thrown.
+    /// From the start, off the request path: every installed hook of this agent's port is written as a fresh install
+    /// would (Claude Code, also in its extra folders and the WSL distros it went to, Codex, WorkBuddy, Cursor, Pi). A WSL
+    /// distro that is not running is not started for it: it is looked at again every few minutes until each one was seen
+    /// running. Each file written is logged; a file that cannot be read or written is logged once and skipped, never thrown.
     /// </summary>
-    internal static async Task MigrateAsync(int port, string headerFile, Func<AgentConfig> cfg, ILogger log, CancellationToken stop)
+    internal static async Task MigrateAsync(int port, string headerFile, HookTransport? transport, Func<AgentConfig> cfg, ILogger log, CancellationToken stop)
     {
         if (OperatingSystem.IsWindows() && CurlArg(headerFile, windows: true) is null)
             log.LogWarning("hooks: the folder of {Path} has $, `, % or \" in its name, which the shells hooks run in would change: " +
                 "the curl hooks cannot send the local key. Start PhoneBox with --config in another folder", headerFile);
         var done = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        while (Migrate(port, headerFile, cfg(), log, done) > 0)
+        while (Migrate(port, headerFile, transport, cfg(), log, done) > 0)
         {
             try { await Task.Delay(RetryEvery, stop); }
             catch (OperationCanceledException) { return; }
@@ -896,7 +930,7 @@ internal static class LocalAuthHooks
 
     /// <summary>One round of <see cref="MigrateAsync"/>: the files not in <paramref name="done"/>; returns how many WSL files
     /// wait for their distro to run.</summary>
-    internal static int Migrate(int port, string headerFile, AgentConfig cfg, ILogger log, ISet<string> done)
+    internal static int Migrate(int port, string headerFile, HookTransport? transport, AgentConfig cfg, ILogger log, ISet<string> done)
     {
         var wslHeader = WslPath(headerFile);
         void Json(string path, bool wsl)
@@ -906,11 +940,12 @@ internal static class LocalAuthHooks
             try
             {
                 var written = new List<string>();
-                if (!MigrateJson(path, port, header, written.Add)) return;
+                // a distro cannot open the Windows agent's socket: its hooks use TLS
+                if (!MigrateJson(path, port, header, wsl ? transport?.WithoutSocket() : transport, written.Add)) return;
                 // a file written through \\wsl.localhost comes out 0644; the hooks' own install makes it owner-only again
                 if (wsl && WslHookInstalls.RestrictInDistro(written) is { } restrictError)
                     log.LogWarning("hooks: {Path}: {Error}", path, restrictError);
-                log.LogInformation("hooks: {Path} now sends the local key", path);
+                log.LogInformation("hooks: {Path} now checks it reaches PhoneBox before it sends anything", path);
                 if (path == CodexHook.HooksPath)
                 {
                     // Codex skips a changed hook until it is trusted again: the settings page says so too
@@ -918,7 +953,7 @@ internal static class LocalAuthHooks
                     log.LogWarning("hooks: PhoneBox updated the Codex hook: start a new Codex session and trust it again (/hooks, or Settings › Hooks)");
                 }
             }
-            catch (Exception ex) { log.LogWarning("hooks: could not add the local key to {Path}: {Message}", path, ex.Message); }
+            catch (Exception ex) { log.LogWarning("hooks: could not update {Path}: {Message}", path, ex.Message); }
         }
         var waiting = 0;
         try
@@ -935,11 +970,11 @@ internal static class LocalAuthHooks
             waiting += cursorStopped.Count(p => !done.Contains(p));
             foreach (var t in PiHook.Targets().Where(t => t.Installed && done.Add(t.Path)))
             {
-                try { if (MigratePi(t.Path, port, headerFile)) log.LogInformation("hooks: {Path} now sends the local key", t.Path); }
-                catch (Exception ex) { log.LogWarning("hooks: could not add the local key to {Path}: {Message}", t.Path, ex.Message); }
+                try { if (MigratePi(t.Path, port, headerFile, transport)) log.LogInformation("hooks: {Path} now checks it reaches PhoneBox before it sends anything", t.Path); }
+                catch (Exception ex) { log.LogWarning("hooks: could not update {Path}: {Message}", t.Path, ex.Message); }
             }
         }
-        catch (Exception ex) { log.LogWarning("hooks: the local key was not added to every hook: {Message}", ex.Message); }
+        catch (Exception ex) { log.LogWarning("hooks: not every hook was updated: {Message}", ex.Message); }
         return waiting;
     }
 }

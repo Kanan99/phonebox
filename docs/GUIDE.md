@@ -606,7 +606,7 @@ where Claude Code has been used (its home has a `~/.claude` folder); the setting
 before you press it. PhoneBox remembers the distros it installed to, so *Remove hook* still takes the hooks off there
 after WSL watching is turned off (once the distro runs: a stopped distro is never started for it). With WSL watching
 off and no hook installed in a distro, the settings page does not look into WSL at all. The hooks reach the agent on
-`127.0.0.1`, which works when WSL shares the loopback with Windows (`networkingMode=mirrored` in `.wslconfig`);
+`127.0.0.1:8767` over HTTPS with its key pinned, which works when WSL shares the loopback with Windows (`networkingMode=mirrored` in `.wslconfig`);
 otherwise they fail and Claude Code asks in the terminal as usual (the settings say so under the button); `curl`
 must be installed in the distro. Start the distro before you press *Install hook*. If the hook is already installed
 on Windows when you turn WSL watching on, the button shows *Remove hook*: press it, then *Install hook*, so the
@@ -664,8 +664,8 @@ Projects opened over Remote - WSL run their hooks inside the distro, from its ow
 watch Cursor in WSL** on, *Install hook* writes there too (in each running distro where Cursor's server has been used);
 PhoneBox remembers the distros it installed to, so *Remove hook* still takes it off there after WSL watching is
 turned off (once the distro runs: a stopped distro is never started for it). With WSL watching off and no hook
-installed in a distro, the settings page does not look into WSL at all. That hook reaches the agent on `127.0.0.1`,
-which works when WSL shares the loopback with Windows
+installed in a distro, the settings page does not look into WSL at all. That hook reaches the agent on
+`127.0.0.1:8767` over HTTPS with its key pinned, which works when WSL shares the loopback with Windows
 (`networkingMode=mirrored` in `.wslconfig`); otherwise it fails and Cursor goes on as usual.
 
 OpenCode needs no hook: prompts are off until you turn them on — press the **Ask on the phone** switch under
@@ -851,7 +851,9 @@ disconnected and come back, or the receiver has been plugged in again.
   through the link the tray icon (menu bar icon, or a second start of PhoneBox) opens, the link printed in the
   terminal, or with the key pasted into the page. After PhoneBox restarts, sign in again the same way: sessions are
   kept in memory only. **Settings › Advanced › Sign out all browsers** ends every browser's session. The coding-agent hooks read the
-  key from `local-auth.header` when they run; webhooks take the webhook key.
+  key from `local-auth.header` when they run, and send it only once they know they reach PhoneBox: through a private
+  Unix socket on Linux and macOS, over HTTPS with the agent's key pinned (port 8767) on Windows and from WSL. Webhooks
+  take the webhook key.
 - The optional Wi-Fi port (8766) only serves the panel API, only over TLS pinned to the paired certificate, and only
   with the paired key. Settings, shortcut tests and pairing stay local. **New key** in the settings unpairs all phones.
 - The phone only ever sends a shortcut **id** (and, for a key that takes one, a number the agent checks and writes

@@ -60,7 +60,18 @@ var lanCert = lanCfg.Enabled && lanCfg.Port != Port && lanPortProblem is null ? 
 var activeLanPort = lanCert is not null ? lanCfg.Port : (int?)null;
 // USB uses the same certificate as Wi-Fi; the agent hands its fingerprint to the app over adb (see UsbLink.cs)
 var usbCert = lanCert ?? Lan.Certificate(configDir);
-var usb = new UsbLink(UsbLink.FreeLoopbackPort(), Lan.Fingerprint(usbCert));
+// The coding-agent hooks check they reach this agent before they send the key or a tool call (see HookTransport): a
+// private Unix socket on Linux and macOS, TLS with this certificate pinned on Windows (and from WSL).
+var hookTransport = HookTransport.Choose(configDir, Port, lanCfg.Port, usbCert, out var hookSocketProblem, out var hookTlsMoved);
+HookTransport.Current = hookTransport;
+// a port another program holds would stop the whole agent when Kestrel binds it (the usual one was already swapped for
+// a free one; this is for one taken in between): the hooks then get no answer, and the log and Settings say why
+var hookTlsProblem = hookTransport.Socket is null ? Lan.PortProblem(hookTransport.TlsPort, IPAddress.Loopback) : null;
+if (hookTlsProblem is not null)
+    HookTransport.Problem = $"port {hookTransport.TlsPort} for the coding-agent hooks could not be opened ({hookTlsProblem}); restart PhoneBox";
+var usbPort = UsbLink.FreeLoopbackPort();
+while (usbPort == hookTransport.TlsPort) usbPort = UsbLink.FreeLoopbackPort();
+var usb = new UsbLink(usbPort, Lan.Fingerprint(usbCert));
 
 var builder = WebApplication.CreateBuilder(new WebApplicationOptions
 {
@@ -77,6 +88,9 @@ builder.WebHost.ConfigureKestrel(k =>
     k.Listen(IPAddress.Loopback, usb.Port, l => l.UseHttps(usbCert));
     // Wi-Fi / Tailscale: HTTPS with a pinned self-signed certificate, token required (see Lan.cs).
     if (lanCert is not null) k.Listen(IPAddress.Any, lanCfg.Port, l => l.UseHttps(lanCert));
+    // The hooks: their private socket, or loopback TLS with the certificate they pin; only their endpoints (RequestGate)
+    if (hookTransport.Socket is { } hookSocket) k.ListenUnixSocket(hookSocket, HookTransport.Mark);
+    else if (hookTlsProblem is null) k.Listen(IPAddress.Loopback, hookTransport.TlsPort, l => { l.UseHttps(usbCert); HookTransport.Mark(l); });
 });
 builder.Logging.ClearProviders();
 builder.Logging.AddFilter("Microsoft", LogLevel.Warning);
@@ -1108,7 +1122,7 @@ app.MapGet("/api/claude/hook", (ConfigStore cfg) =>
     // full paths are fine here: this endpoint answers the settings page on this computer only
     var targets = ClaudeHook.AllTargets(cfg.Get().Claude);
     // installed while any file has it, so Remove stays reachable when another file couldn't be written
-    return Results.Json(new { installed = targets.Any(t => t.Installed), path = ClaudeHook.SettingsPath, paths = targets });
+    return Results.Json(new { installed = targets.Any(t => t.Installed), path = ClaudeHook.SettingsPath, paths = targets, transportProblem = HookTransport.Problem });
 });
 app.MapPost("/api/claude/hook", (ConfigStore cfg) => ClaudeHook.ConfigureAll(true, Port, cfg.Get().Claude) is { } err ? Results.BadRequest(new { error = err }) : Results.Ok());
 app.MapDelete("/api/claude/hook", (ConfigStore cfg) => ClaudeHook.ConfigureAll(false, Port, cfg.Get().Claude) is { } err ? Results.BadRequest(new { error = err }) : Results.Ok());
@@ -1134,7 +1148,7 @@ app.MapPost(CodexHook.Endpoint, async (HttpRequest req, ConfigStore cfg, Approva
     var output = await CodexHook.HandleAsync(input, cfg, approvals, sessions, req.HttpContext.RequestAborted);
     return output is null ? Results.Text("") : Results.Json(output);
 });
-app.MapGet("/api/codex/hook", () => Results.Json(new { installed = CodexHook.Installed(), path = CodexHook.HooksPath, retrustNeeded = CodexHook.RetrustNeeded() }));
+app.MapGet("/api/codex/hook", () => Results.Json(new { installed = CodexHook.Installed(), path = CodexHook.HooksPath, retrustNeeded = CodexHook.RetrustNeeded(), transportProblem = HookTransport.Problem }));
 app.MapDelete("/api/codex/hook/retrust", () => { CodexHook.SetRetrust(false); return Results.Ok(); });
 app.MapPost("/api/codex/hook", (ConfigStore cfg) => CodexHook.Configure(true, Port, cfg.Get().Claude.TimeoutSec) is { } err ? Results.BadRequest(new { error = err }) : Results.Ok());
 app.MapDelete("/api/codex/hook", (ConfigStore cfg) => CodexHook.Configure(false, Port, cfg.Get().Claude.TimeoutSec) is { } err ? Results.BadRequest(new { error = err }) : Results.Ok());
@@ -1167,7 +1181,7 @@ app.MapPost(WorkBuddyHook.Endpoint, async (HttpRequest req, ConfigStore cfg, App
 // The phone-safe facts (installed flag, approval switch) reach the phone inside the "work"
 // feed instead: this read would need the settings path in it (the local page names the file),
 // and that path carries the user's home folder — it never goes out, so the endpoint stays local.
-app.MapGet("/api/workbuddy/hook", () => Results.Json(new { installed = WorkBuddyHook.Installed(), path = WorkBuddyHook.SettingsPath }));
+app.MapGet("/api/workbuddy/hook", () => Results.Json(new { installed = WorkBuddyHook.Installed(), path = WorkBuddyHook.SettingsPath, transportProblem = HookTransport.Problem }));
 app.MapPost("/api/workbuddy/hook", (ConfigStore cfg) => WorkBuddyHook.Configure(true, Port, cfg.Get().WorkBuddy.TimeoutSec) is { } err ? Results.BadRequest(new { error = err }) : Results.Ok());
 app.MapDelete("/api/workbuddy/hook", (ConfigStore cfg) => WorkBuddyHook.Configure(false, Port, cfg.Get().WorkBuddy.TimeoutSec) is { } err ? Results.BadRequest(new { error = err }) : Results.Ok());
 
@@ -1191,6 +1205,7 @@ app.MapGet("/api/pi/hook", () =>
         installed = targets.Any(t => t.Installed),
         path = (targets.FirstOrDefault(t => t.Installed) ?? targets[0]).Path,
         paths = targets,
+        transportProblem = HookTransport.Problem,
     });
 });
 app.MapPost("/api/pi/hook", (ConfigStore cfg) => PiHook.ConfigureAll(true, Port, cfg.Get().Claude.TimeoutSec) is { } err ? Results.BadRequest(new { error = err }) : Results.Ok());
@@ -1441,9 +1456,34 @@ app.MapDelete("/api/settings/shortcut-icon", (string id, HttpRequest req, Config
 app.Lifetime.ApplicationStarted.Register(() =>
     app.Logger.LogInformation("PhoneBox agent {Version} ready on http://127.0.0.1:{Port}, phone USB port {UsbPort} (config: {Path})",
         AppPaths.Version, Port, usb.Port, configPath));
-// hooks installed by an earlier version send no local key: add it to them beside the start (a stopped WSL distro's later)
+// hooks installed by an earlier version post plainly to the local port (some without the key): they are written anew
+// beside the start, as an install would (a stopped WSL distro's later)
 app.Lifetime.ApplicationStarted.Register(() => _ = Task.Run(() =>
-    LocalAuthHooks.MigrateAsync(Port, localAuth.HeaderFile, configStore.Get, app.Logger, app.Lifetime.ApplicationStopping)));
+    LocalAuthHooks.MigrateAsync(Port, localAuth.HeaderFile, hookTransport, configStore.Get, app.Logger, app.Lifetime.ApplicationStopping)));
+if (hookTransport.Socket is { } hookSocketPath)
+{
+    app.Lifetime.ApplicationStarted.Register(() =>
+    {
+        HookTransport.RestrictSocket(hookSocketPath);
+        app.Logger.LogInformation("hooks: served on {Socket}", hookSocketPath);
+    });
+    // the next start finds no file to check; one left by a crash is removed then (HookTransport.PrepareSocket)
+    app.Lifetime.ApplicationStopped.Register(() =>
+    {
+        try { File.Delete(hookSocketPath); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+    });
+}
+else
+    app.Lifetime.ApplicationStarted.Register(() =>
+    {
+        if (hookSocketProblem is not null)
+            app.Logger.LogWarning("hooks: no private socket ({Problem}): they use TLS on port {TlsPort} instead", hookSocketProblem, hookTransport.TlsPort);
+        if (hookTlsMoved is not null) app.Logger.LogWarning("hooks: {Moved}", hookTlsMoved);
+        if (hookTlsProblem is not null)
+            app.Logger.LogWarning("hooks: port {TlsPort} could not be opened ({Problem}): the coding-agent hooks get no answer until PhoneBox restarts",
+                hookTransport.TlsPort, hookTlsProblem);
+        else app.Logger.LogInformation("hooks: served over TLS on 127.0.0.1:{TlsPort}", hookTransport.TlsPort);
+    });
 if (lanPortProblem is not null)
     app.Lifetime.ApplicationStarted.Register(() => app.Logger.LogWarning(
         "Wi-Fi is off: port {LanPort} could not be opened ({Problem}). Choose another port in Settings › Wi-Fi{Hint}",

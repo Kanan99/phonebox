@@ -11,8 +11,8 @@ namespace PhoneBox.Agent;
 /// including ones Cursor would run by itself, so the phone is asked only while "Ask on the phone" for Cursor is on.
 ///
 /// A project opened over Remote - WSL runs its hooks inside the distro, from the distro's ~/.cursor/hooks.json, so the
-/// hook is installed there too (with WSL watching on for Cursor): its curl reaches this agent on 127.0.0.1 when WSL
-/// shares the loopback with Windows (networkingMode=mirrored); otherwise curl fails and Cursor goes on as usual. The
+/// hook is installed there too (with WSL watching on for Cursor): its curl reaches this agent's hook TLS port on 127.0.0.1
+/// when WSL shares the loopback with Windows (networkingMode=mirrored); otherwise curl fails and Cursor goes on as usual. The
 /// files it went to are remembered (<see cref="WslInstallsPath"/>, see <see cref="WslHookInstalls"/>).
 /// </summary>
 public static class CursorHook
@@ -115,29 +115,36 @@ public static class CursorHook
     /// turned off, a failure prints nothing, and the exit code is always 0.
     /// </para>
     /// With <paramref name="headerFile"/> both send the local key, read from that file when the hook runs (see
-    /// <see cref="LocalAuth"/>); a file that cannot be read fails like an agent that cannot be reached.
+    /// <see cref="LocalAuth"/>); a file that cannot be read fails like an agent that cannot be reached. With
+    /// <paramref name="transport"/> both make sure they reach this agent before sending anything (see
+    /// <see cref="HookTransport"/>); a failed check also prints nothing.
     /// </summary>
-    internal static string HookCommand(int port, bool windows, string? headerFile = null) => windows
+    internal static string HookCommand(int port, bool windows, string? headerFile = null, HookTransport? transport = null) => windows
         // The request: Cursor's reference says "On Windows, the desktop app runs hook commands through PowerShell and
         // pipes the JSON into the command", and "a PowerShell script reads it from `$input`" while "other programs read
         // it from stdin". So the process's stdin is read first, as UTF-8 (Cursor sends UTF-8 JSON; PowerShell decodes
         // stdin with the console's OEM code page), and the pipeline input when stdin has nothing. The pipeline input is
         // fetched with Get-Variable: a literal $input in the command makes PowerShell read stdin into it before the
         // command runs, already decoded with the OEM code page.
+        // It is posted with curl.exe, as the Claude Code hook does on Windows: Invoke-WebRequest has no way to pin the
+        // agent's key in both Windows PowerShell and PowerShell 7 (a certificate callback runs on a thread without a
+        // runspace in 7). $OutputEncoding: what PowerShell pipes into a program is ASCII in Windows PowerShell otherwise.
+        // The answer is ASCII JSON (the agent escapes the rest), so the console's code page does not matter for it.
         ? "$ProgressPreference = 'SilentlyContinue'; " +
           "try { $b = ''; if ([Console]::IsInputRedirected) { " +
           "$b = (New-Object IO.StreamReader([Console]::OpenStandardInput(), (New-Object Text.UTF8Encoding $false))).ReadToEnd() }; " +
           "if (-not $b.Trim()) { $e = Get-Variable -Name input -ValueOnly -ErrorAction SilentlyContinue; " +
           "if ($e) { $b = @(foreach ($l in $e) { $l }) -join ' ' } }; " +
-          "$r = Invoke-WebRequest -UseBasicParsing -Method Post " +
-          $"-Uri 'http://127.0.0.1:{port}{Endpoint}' " + (headerFile is null ? "" : LocalAuthHooks.PowerShellArg(headerFile) + " ") +
-          "-ContentType 'application/json; charset=utf-8' " +
-          "-Body ([Text.Encoding]::UTF8.GetBytes($b)) -TimeoutSec 3600; [Console]::Out.Write($r.Content) } catch { }; exit 0"
+          "$OutputEncoding = New-Object Text.UTF8Encoding $false; " +
+          $"$r = $b | curl.exe -s -f --noproxy 127.0.0.1 {LocalAuthHooks.CurlTarget(port, Endpoint, true, transport)}" +
+          (headerFile is null ? "" : " -H " + LocalAuthHooks.PowerShellQuote("@" + headerFile)) +
+          " -H 'Content-Type: application/json' --data-binary '@-'; " +
+          "if ($LASTEXITCODE -eq 0) { [Console]::Out.Write(($r -join \"`n\")) } } catch { }; exit 0"
         // `|| true`: with the agent unreachable (WSL without mirrored networking) curl exits 7; Cursor would let the
         // command run anyway, but log the hook as failed every time
         // -f: a refusal (401) prints nothing; any text would be read as an answer, and Cursor blocks the command on one it
         // cannot read
-        : $"curl -s -f --noproxy 127.0.0.1 --max-time 3600 -X POST http://127.0.0.1:{port}{Endpoint}"
+        : $"curl -s -f --noproxy 127.0.0.1 {LocalAuthHooks.CurlTarget(port, Endpoint, false, transport)}"
           + (headerFile is null ? "" : " " + LocalAuthHooks.CurlArg(headerFile, windows: false))
           + " -H \"Content-Type: application/json\" --data-binary \"@-\" || true";
 
@@ -168,7 +175,8 @@ public static class CursorHook
             // the page offers Remove, which says the distro must run first
             .Concat(stopped.Select(p => new { path = p, installed = true, complete = true, running = false }))
             .ToList();
-        return new { installed = paths.Any(p => p.installed), paths };
+        // why the hook gets no answer although it is installed (see HookTransport.Problem)
+        return new { installed = paths.Any(p => p.installed), paths, transportProblem = HookTransport.Problem };
     }
 
     /// <summary>
@@ -179,16 +187,17 @@ public static class CursorHook
     /// </summary>
     public static string? ConfigureAll(bool install, int port, int timeoutSec, bool wsl) =>
         ConfigureAll(install, port, timeoutSec, wsl, (HooksPath, OperatingSystem.IsWindows()), () => WslHomes.Running(), WslInstallsPath,
-            headerFile: LocalAuth.HookHeaderFile);
+            headerFile: LocalAuth.HookHeaderFile, transport: HookTransport.Current);
 
     /// <param name="headerFile">The local key's header file the hook reads; inside a distro as WSL sees it (/mnt/c/…).</param>
+    /// <param name="transport">How the hook reaches the agent; a distro's uses TLS (it cannot open a Windows socket).</param>
     internal static string? ConfigureAll(bool install, int port, int timeoutSec, bool wsl, (string Path, bool Windows) native,
         Func<IReadOnlyList<WslHomes.Entry>> running, string installsPath, Func<IReadOnlyList<string>, string?>? restrict = null,
-        string? headerFile = null) =>
+        string? headerFile = null, HookTransport? transport = null) =>
         WslHookInstalls.ConfigureAll(install, wsl, running, installsPath, ".cursor", "hooks.json",
-            native: () => ConfigureAll(install, port, timeoutSec, [native], headerFile),
+            native: () => ConfigureAll(install, port, timeoutSec, [native], headerFile, transport),
             inDistro: (path, home, wrote) => Configure(install, port, timeoutSec, path, windows: false, reachable: home, wrote: wrote,
-                headerFile: LocalAuthHooks.WslPath(headerFile)),
+                headerFile: LocalAuthHooks.WslPath(headerFile), transport: transport?.WithoutSocket()),
             restrict: restrict);
 
     /// <summary>The distros' hooks.json files the hook was installed to, as remembered (see <see cref="WslHookInstalls.Remembered"/>).</summary>
@@ -197,12 +206,12 @@ public static class CursorHook
     /// <summary>Every target is tried, also after one failed: one unreadable hooks.json must not leave the others
     /// installed when removing, or not installed when installing.</summary>
     internal static string? ConfigureAll(bool install, int port, int timeoutSec, IReadOnlyList<(string Path, bool Windows)> targets,
-        string? headerFile = null)
+        string? headerFile = null, HookTransport? transport = null)
     {
         string? error = null;
         foreach (var (path, windows) in targets)
         {
-            var e = Configure(install, port, timeoutSec, path, windows, headerFile: headerFile);
+            var e = Configure(install, port, timeoutSec, path, windows, headerFile: headerFile, transport: transport);
             if (e is not null) error ??= $"{path}: {e}";
         }
         return error;
@@ -242,7 +251,7 @@ public static class CursorHook
     /// can be read: a share that stopped answering could still hold the hook.
     /// </summary>
     internal static string? Configure(bool install, int port, int timeoutSec, string path, bool windows, string? reachable = null,
-        Action<string>? wrote = null, string? headerFile = null)
+        Action<string>? wrote = null, string? headerFile = null, HookTransport? transport = null)
     {
         try
         {
@@ -290,7 +299,7 @@ public static class CursorHook
                 if (install)
                     list.Add(new JsonObject
                     {
-                        ["command"] = HookCommand(port, windows, headerFile),
+                        ["command"] = HookCommand(port, windows, headerFile, transport),
                         // the phone's time to answer plus a margin, so Cursor does not give up on a pending request
                         ["timeout"] = Math.Clamp(timeoutSec, 10, 3600) + 15,
                     });

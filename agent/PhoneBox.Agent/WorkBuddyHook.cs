@@ -46,7 +46,7 @@ public static class WorkBuddyHook
     /// <summary>Installs or removes the hook in ~/.workbuddy/settings.json. Returns an error message, or null on success.</summary>
     public static string? Configure(bool install, int port, int timeoutSec)
     {
-        var error = ClaudeHook.Configure(install, port, timeoutSec, SettingsPath, Endpoint, headerFile: LocalAuth.HookHeaderFile);
+        var error = ClaudeHook.Configure(install, port, timeoutSec, SettingsPath, Endpoint, headerFile: LocalAuth.HookHeaderFile, transport: HookTransport.Current);
         ForgetCached();
         return error;
     }

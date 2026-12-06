@@ -12,6 +12,8 @@ namespace PhoneBox.Agent;
 /// TLS with the certificate the app pins (handed over adb), needs the key the PhoneBox app made (read over adb), and serves
 /// only the phone API.</item>
 /// <item>The optional Wi-Fi port only serves the phone API, only over TLS, and only with the paired token.</item>
+/// <item>The coding-agent hooks' own listener (see <see cref="HookTransport"/>): a Unix socket in a private folder, or a
+/// loopback TLS port whose key the hooks pin. It serves the hooks' endpoints alone, with the local key.</item>
 /// </list>
 /// </summary>
 /// <param name="lanPort">The Wi-Fi listener's port, or null when the agent did not open one.</param>
@@ -81,6 +83,14 @@ internal sealed class RequestGate(int localPort, string[] sameOrigins, UsbLink u
     {
         var origin = ctx.Request.Headers.Origin.ToString();
         IDisposable? session = null; // a browser session's request ends when the session does
+        if (HookTransport.OnHookListener(ctx))
+        {
+            // a coding-agent hook that made sure it reached this agent: its endpoints only, with the local key, and never
+            // taken as the phone (nothing below runs for it)
+            if (!localAuth.AdmitHook(ctx)) return;
+            await next();
+            return;
+        }
         if (ctx.Connection.LocalPort == usb.Port && ctx.Request.IsHttps)
         {
             // the phone over USB: only with its app's key, and only the paths the phone uses

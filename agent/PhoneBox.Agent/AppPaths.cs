@@ -79,7 +79,10 @@ public static class AppPaths
     public static void EnsureConfig()
     {
         if (File.Exists(ConfigPath)) return;
-        Directory.CreateDirectory(ConfigDir);
+        // owner-only on Unix: under umask 002 (Ubuntu's default) it came out group-writable, and the hooks' private
+        // socket folder inside it (HookTransport) must not be in a folder others can write to
+        if (OperatingSystem.IsWindows()) Directory.CreateDirectory(ConfigDir);
+        else Directory.CreateDirectory(ConfigDir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         var name = OperatingSystem.IsMacOS() ? "config.default.macos.json" : OperatingSystem.IsLinux() ? "config.default.linux.json" : "config.default.json";
         using var src = Assembly.GetExecutingAssembly().GetManifestResourceStream(name)!;
         using var dst = CreatePrivate(ConfigPath);

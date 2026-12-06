@@ -43,6 +43,12 @@
   **Breaking** for local scripts: the webhook endpoints (`/api/push`, `/api/notify`, `/api/goto`, `/api/refresh`) on
   `127.0.0.1` now need the webhook key (`Authorization: Bearer <key>` or `?token=<key>`, as from other machines) or the
   local key, and other `/api/...` calls need the local key; without one they answer 401.
+- Security: the coding-agent hooks (Claude Code, Codex, WorkBuddy, Cursor, Pi) no longer trust whatever listens on
+  `127.0.0.1:8765`, where another user's program could wait while PhoneBox is closed, collect the local key and the tool
+  calls, and allow or rewrite them. They check they reach this PhoneBox before sending anything: on Linux and macOS
+  through a Unix socket in a private `run` folder next to `config.json`, on Windows (and from WSL) over HTTPS on port
+  `8767` with the agent's key pinned (Windows' curl.exe 7.58.1 or later). Cursor's Windows hook now posts with curl.exe.
+  Installed hooks are rewritten at the next start; **Codex users** trust the changed hook again, as after the last change.
 - Work tracks: the widget now shows which work tracks are waiting on you. A session writes a status line on line 1 of
   its branch's `HANDOFF.md` (`<!-- track: state=blocked; waiting=…; decisions=2; at=… -->`); blocked tracks come first,
   are never dimmed and are counted in **N need you**. The widget is a board with one column per section (a summary when

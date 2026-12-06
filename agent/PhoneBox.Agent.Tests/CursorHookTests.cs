@@ -465,7 +465,7 @@ public sealed class CursorHookTests : IDisposable
         Assert.Contains("-H '@/home/dev/Application Support/local-auth.header'", curl);
         Assert.EndsWith("|| true", curl);
         var ps = CursorHook.HookCommand(18765, windows: true, @"C:\Users\Dev\AppData\Roaming\PhoneBox\local-auth.header");
-        Assert.Contains(@"-Headers @{ 'X-PhoneBox-Local' = ((Get-Content -Raw -LiteralPath 'C:\Users\Dev\AppData\Roaming\PhoneBox\local-auth.header') -split ':', 2)[1].Trim() }", ps);
+        Assert.Contains(@"-H '@C:\Users\Dev\AppData\Roaming\PhoneBox\local-auth.header'", ps);
         Assert.EndsWith("catch { }; exit 0", ps); // a header file that cannot be read fails open like a closed agent
         foreach (var c in new[] { curl, ps })
             Assert.True(CursorHook.IsOurs(new System.Text.Json.Nodes.JsonObject { ["command"] = c }));
@@ -588,7 +588,7 @@ public sealed class CursorHookTests : IDisposable
             Assert.Equal(45, ours.GetProperty("timeout").GetInt32());
             var command = ours.GetProperty("command").GetString()!;
             Assert.Contains("127.0.0.1:18765" + CursorHook.Endpoint, command);
-            Assert.Contains(windows ? "Invoke-WebRequest" : "--noproxy 127.0.0.1", command);
+            Assert.Contains(windows ? "curl.exe -s -f --noproxy 127.0.0.1" : "curl -s -f --noproxy 127.0.0.1", command);
         }
 
         Assert.Null(CursorHook.Configure(true, 18765, 30, path, windows)); // again: still one entry of ours

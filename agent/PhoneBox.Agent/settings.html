@@ -5065,7 +5065,12 @@ async function loadInfo() {
     // with other accounts, "Installed in" names the files that have it, like Cursor's
     if ((claudeHook.paths || []).length > 1) claudeHook.path = claudeHook.paths.filter((p) => p.installed).map((p) => p.path).join(', ');
     for (const [name, hk] of [['claude', claudeHook], ['codex', codexHook], ['cursor', cursorHook], ['workbuddy', workbuddyHook], ['pi', piHook]]) {
-      $(`${name}HookState`).textContent = hk.installed ? t('s.claude.installedIn', { path: hk.path }) : t('s.claude.notInstalled');
+      const state = $(`${name}HookState`);
+      state.textContent = hk.installed ? t('s.claude.installedIn', { path: hk.path }) : t('s.claude.notInstalled');
+      // the hooks' own listener could not be opened: installed, but they get no answer until PhoneBox restarts
+      const broken = hk.installed && hk.transportProblem;
+      if (broken) state.textContent += ' · ' + tc('The hook gets no answer:') + ' ' + hk.transportProblem;
+      state.style.color = broken ? 'var(--warn)' : '';
       const btn = $(`${name}HookBtn`);
       btn.dataset.i18n = hk.installed ? 's.claude.removeHook' : 's.claude.installHook';
       btn.textContent = t(btn.dataset.i18n);
