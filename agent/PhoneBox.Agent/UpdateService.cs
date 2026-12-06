@@ -136,7 +136,13 @@ public sealed class UpdateService(ConfigStore cfg, AdbReverse adb, IHostApplicat
                     _apiUrls[url] = apiUrl;
             _latest = SelectAssets(r, AppPaths.Rid);
             _lastCheck = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            // said at once, not only after Update now: a release without its checksum file is never installed, and
+            // the settings page should tell why the update it lists does not happen. Only while it is an update:
+            // a release that is not newer (installed by hand, or a fork that publishes none) needs no warning
             _error = null;
+            var pending = Status();
+            _error = _latest.Sums is null && (pending.AgentUpdate || pending.AppUpdate) ? NoSumsMessage(_latest.Version) : null;
+            if (_error is not null) log.LogWarning("{Msg}", _error);
             _state = "idle";
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
@@ -159,6 +165,9 @@ public sealed class UpdateService(ConfigStore cfg, AdbReverse adb, IHostApplicat
             // the agent was just replaced and is restarting: this (old) process still sees the update as pending,
             // and a second swap would trip over its own files
             if (_state == "restarting") return;
+            // a release without SHA256SUMS is refused (the check already put the reason in the status); the loop that runs
+            // every minute does not try it again each time, while Update now still gets the refusal as its error
+            if (automatic && _latest is { Sums: null }) return;
             var attempted = false;
             var failed = false;
             if (s.AppUpdate && adb.Connected)
@@ -404,7 +413,7 @@ public sealed class UpdateService(ConfigStore cfg, AdbReverse adb, IHostApplicat
         {
             throw new InvalidOperationException($"{parent} is not writable, so PhoneBox.app cannot update itself there; move it to ~/Applications or install the new version by hand");
         }
-        var dmg = await VerifiedDownloadAsync(_latest!.AgentDmg!, $"PhoneBox-{_latest.Version}-{AppPaths.Rid}.dmg", ct, requireSums: true);
+        var dmg = await VerifiedDownloadAsync(_latest!.AgentDmg!, $"PhoneBox-{_latest.Version}-{AppPaths.Rid}.dmg", ct);
         try
         {
             await ExtractAppAsync(dmg, staging, ct);
@@ -849,28 +858,28 @@ public sealed class UpdateService(ConfigStore cfg, AdbReverse adb, IHostApplicat
         return Convert.ToHexStringLower(SHA256.HashData(stream)) == expectedHex.ToLowerInvariant();
     }
 
+    /// <summary>Why a release without a checksum file is not installed (status line in settings, and the update's error).</summary>
+    internal static string NoSumsMessage(string version) =>
+        $"Release {version} has no SHA256SUMS file, so its downloads cannot be checked; it is not installed. Install it by hand from the release page if you trust it.";
+
     /// <summary>
     /// Downloads a release asset and checks it against the release's SHA256SUMS. A copy that does not match (a damaged
-    /// download, or an old partial file kept in the updates folder) is deleted and fetched once more, then refused. A
-    /// release without a checksum file (none so far) is installed as before, with a warning.
+    /// download, or an old partial file kept in the updates folder) is deleted and fetched once more, then refused.
+    /// Every asset needs the checksum file: the agent zip and the phone app as much as the macOS disk image. Without it
+    /// nothing tells a genuine download from one swapped on the way or on a mirror, and the agent would replace its own
+    /// executable with whatever came back, so a release that lacks it is refused instead of installed unchecked.
     /// </summary>
-    /// <param name="requireSums">Refuse an asset of a release without a checksum file instead of installing it unchecked (an app update replaces a signed app, so it never goes unchecked).</param>
-    private async Task<string> VerifiedDownloadAsync(string url, string localName, CancellationToken ct, bool requireSums = false)
+    internal async Task<string> VerifiedDownloadAsync(string url, string localName, CancellationToken ct)
     {
         var release = _latest!;
-        if (release.Sums is null && requireSums)
-            throw new InvalidOperationException($"release {release.Version} has no SHA256SUMS file, so {localName} cannot be checked and the update was not installed");
-        if (release.Sums is null)
-        {
-            log.LogWarning("release {Version} has no SHA256SUMS file; {Name} is installed without a checksum check", release.Version, localName);
-            return await DownloadAsync(url, localName, ct);
-        }
+        if (release.Sums is null) throw new InvalidOperationException(NoSumsMessage(release.Version));
         var asset = AssetName(url);
         var sumsName = AssetName(release.Sums);
         string? expected = null;
         for (var attempt = 0; attempt < 2 && expected is null; attempt++)
         {
             var sumsPath = await DownloadAsync(release.Sums, sumsName, ct);
+            await VerifySumsSignatureAsync(release, sumsPath, ct);
             expected = ExpectedSha256(await File.ReadAllTextAsync(sumsPath, ct), asset);
             if (expected is null) File.Delete(sumsPath); // not a listing, or an older copy: fetch it again
         }
@@ -883,6 +892,38 @@ public sealed class UpdateService(ConfigStore cfg, AdbReverse adb, IHostApplicat
             log.LogWarning("{Name} does not match the release checksum; downloading it again", asset);
         }
         throw new InvalidOperationException($"{asset} does not match the release checksum; the update was not installed");
+    }
+
+    /// <summary>
+    /// The minisign public key (the base64 "RW..." line of a minisign .pub file) that signs SHA256SUMS, or null for none.
+    /// None is built in yet, so this check is off.
+    /// </summary>
+    /// <remarks>
+    /// SHA256SUMS comes from the same GitHub release as the files it lists, so it proves a download is intact, not who
+    /// published it: whoever can change the release can change both. A detached signature made with a key that never
+    /// leaves the maintainer closes that gap. It is prepared but switched off: .NET 10 has no Ed25519 (System.Security.
+    /// Cryptography offers it only inside the composite ML-DSA algorithms, which minisign does not use), and the agent
+    /// bundles no vetted library for it; a hand-written Ed25519 verifier is not worth the risk. To switch it on: add a
+    /// vetted Ed25519 implementation (or a .NET version that has one), set this key, have <see cref="SelectAssets"/>
+    /// pick up SHA256SUMS-&lt;v&gt;.txt.minisig, and verify it in <see cref="VerifySumsSignatureAsync"/>; release.yml
+    /// carries the matching signing step, commented out.
+    /// </remarks>
+    internal static readonly string? SumsPublicKey = null;
+
+    /// <summary>
+    /// Where the signature of SHA256SUMS is checked, before any hash in it is trusted. Without a built-in key it is
+    /// skipped (logged). With a key but no verifier in this build it refuses the update: a configured key must never be
+    /// skipped silently.
+    /// </summary>
+    private Task VerifySumsSignatureAsync(Release release, string sumsPath, CancellationToken ct)
+    {
+        if (SumsPublicKey is null)
+        {
+            log.LogInformation("no update signing key is built into this agent; {Name} of release {Version} is used without a signature check",
+                Path.GetFileName(sumsPath), release.Version);
+            return Task.CompletedTask;
+        }
+        throw new InvalidOperationException("this agent has an update signing key but cannot check Ed25519 signatures; the update was not installed");
     }
 }
 

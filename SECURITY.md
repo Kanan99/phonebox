@@ -44,3 +44,25 @@ so anyone on that network can add a command widget that runs any command; a prox
 pages away, too: a rewritten `Host` lets DNS rebinding through, and the `Sec-Fetch-Site` check no longer helps for
 browsers that do not send it or for a proxy that drops it, as a hand-written WebSocket relay often does. To use
 PhoneBox from another device, pair it over Wi-Fi or Tailscale instead.
+
+## How updates are checked
+
+The agent updates itself and the phone app from the GitHub release named in Settings › General › Updates. Every file it
+installs from there (the agent zip on Windows and Linux, the disk image on macOS, the phone app) must be listed in the
+release's `SHA256SUMS-<version>.txt` and match it; a copy that does not match is deleted, fetched once more and then
+refused. A release without that file, or whose file does not list the download, is never installed: the Updates card
+says why. The checksum file comes from the same release as the files it lists, so it proves a download is complete and
+unchanged on its way, not who published it. On top of that:
+
+- macOS: the new `PhoneBox.app` must pass `codesign --verify` and be signed by the same identity as the running one.
+- Android: the phone refuses an app signed with a different key, and the agent never uninstalls the app to force one.
+- Windows and Linux: the zip has no signature of its own that the agent checks, so these rest on the checksum file and
+  on access to the GitHub release. Every release also carries a build provenance attestation
+  (`PhoneBox-<version>.intoto.jsonl`, also checkable with `gh attestation verify`), which the agent does not check.
+
+A signature over the checksum file, made with a key that never leaves the maintainer, is prepared but off: the agent has
+a hook for it (`UpdateService.SumsPublicKey` and `VerifySumsSignatureAsync`) and no key is built in, so it is skipped
+with a note in the log. .NET 10 offers Ed25519 only inside its composite post-quantum signatures, not for minisign's
+signatures, and PhoneBox does not add a crypto library for it, so the check itself is not written yet; once a key is
+built in, an agent that cannot check the signature refuses the update rather than skip it. `release.yml` has the
+matching signing step, commented out, with what the maintainer must do first.

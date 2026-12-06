@@ -162,6 +162,153 @@ b47da3d09583268d7bacef2d4375555313bf455af8a3ab16fd4d7ee95082826e  PhoneBoxAgent-
         finally { File.Delete(file); }
     }
 
+    // S9: the agent zip (Windows and Linux self-update) and the phone app go through the same checked download as the
+    // macOS disk image, and none of them is ever installed without the release's checksum file.
+    private const string SignedVersion = "9.9.9";
+    private static readonly string ZipName = $"PhoneBoxAgent-{SignedVersion}-{AppPaths.Rid}.zip";
+    private const string ApkName = $"PhoneBox-{SignedVersion}.apk";
+    private const string SumsName = $"SHA256SUMS-{SignedVersion}.txt";
+    private static string AssetUrl(string name) => $"https://example.invalid/download/v{SignedVersion}/{name}";
+
+    /// <summary>An updater whose latest release has the given assets (file name → content), after a check.</summary>
+    private static async Task<(UpdateService Svc, AssetServer Http, string Downloads)> CheckedRelease(string dir, Dictionary<string, byte[]> assets,
+        string version = SignedVersion)
+    {
+        var list = string.Join(",", assets.Keys.Select(n => $$"""{ "name": "{{n}}", "browser_download_url": "{{AssetUrl(n)}}" }"""));
+        var relJson = $$"""{ "tag_name": "v{{version}}", "html_url": "https://example.invalid/release", "assets": [{{list}}] }""";
+        var cfgPath = Path.Combine(dir, "config.json");
+        File.WriteAllText(cfgPath, JsonSerializer.Serialize(new { updates = new { auto = false } }));
+        var cfg = new ConfigStore(cfgPath);
+        var adb = new AdbReverse(cfg, NullLogger<AdbReverse>.Instance);
+        var downloads = Path.Combine(dir, "dl");
+        var svc = new UpdateService(cfg, adb, new NoopLifetime(), NullLogger<UpdateService>.Instance) { DownloadsDir = downloads };
+        var http = new AssetServer(relJson, assets);
+        typeof(UpdateService).GetField("_http", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(svc, new HttpClient(http));
+        await svc.CheckAsync();
+        return (svc, http, downloads);
+    }
+
+    private static string SumsFor(params (string Name, byte[] Content)[] files) =>
+        string.Concat(files.Select(f => $"{Convert.ToHexStringLower(SHA256.HashData(f.Content))}  {f.Name}\n"));
+
+    private static string TempDir()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "pb-upd-sums-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        return dir;
+    }
+
+    [Fact]
+    public async Task AReleaseWithoutAChecksumFileThatIsNotAnUpdateRaisesNoWarning()
+    {
+        // installed by hand already, or a fork that publishes no checksum files: nothing is pending, so nothing to warn about
+        var dir = TempDir();
+        try
+        {
+            var (svc, _, _) = await CheckedRelease(dir, new() { ["PhoneBoxAgent-0.0.1-" + AppPaths.Rid + ".zip"] = "zip"u8.ToArray() }, version: "0.0.1");
+            Assert.False(svc.Status().AgentUpdate || svc.Status().AppUpdate);
+            Assert.Null(svc.Status().Error);
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Theory]
+    [InlineData(false)] // the agent zip: Windows and Linux replace the agent's own files with it
+    [InlineData(true)]  // the phone app takes the same path
+    public async Task AReleaseWithoutAChecksumFileIsRefusedAndNothingIsDownloaded(bool apk)
+    {
+        var dir = TempDir();
+        try
+        {
+            var (svc, http, downloads) = await CheckedRelease(dir, new() { [ZipName] = "zip"u8.ToArray(), [ApkName] = "apk"u8.ToArray() });
+            // the settings page says why the listed update does not happen, before anyone presses Install update
+            Assert.Equal(UpdateService.NoSumsMessage(SignedVersion), svc.Status().Error);
+            Assert.Contains("SHA256SUMS", svc.Status().Error);
+
+            var name = apk ? ApkName : ZipName;
+            var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => svc.VerifiedDownloadAsync(AssetUrl(name), name, default));
+            Assert.Equal(UpdateService.NoSumsMessage(SignedVersion), ex.Message);
+            Assert.Empty(http.Served);
+            Assert.False(Directory.Exists(downloads) && Directory.EnumerateFiles(downloads).Any());
+        }
+        finally { try { Directory.Delete(dir, true); } catch { } }
+    }
+
+    [Fact]
+    public async Task AChecksumFileWithoutTheAgentZipIsRefused()
+    {
+        var dir = TempDir();
+        try
+        {
+            var apk = "apk"u8.ToArray();
+            var (svc, http, downloads) = await CheckedRelease(dir, new()
+            {
+                [ZipName] = "zip"u8.ToArray(), [ApkName] = apk, [SumsName] = Encoding.UTF8.GetBytes(SumsFor((ApkName, apk))),
+            });
+            Assert.Null(svc.Status().Error);
+            var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => svc.VerifiedDownloadAsync(AssetUrl(ZipName), ZipName, default));
+            Assert.Contains("not listed", ex.Message);
+            Assert.DoesNotContain(ZipName, http.Served); // refused before the zip itself is fetched
+            Assert.False(File.Exists(Path.Combine(downloads, ZipName)));
+        }
+        finally { try { Directory.Delete(dir, true); } catch { } }
+    }
+
+    [Fact]
+    public async Task AnAgentZipThatDoesNotMatchItsChecksumIsRefusedAndDeleted()
+    {
+        var dir = TempDir();
+        try
+        {
+            var (svc, http, downloads) = await CheckedRelease(dir, new()
+            {
+                [ZipName] = "a different zip"u8.ToArray(), [SumsName] = Encoding.UTF8.GetBytes(SumsFor((ZipName, "zip"u8.ToArray()))),
+            });
+            var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => svc.VerifiedDownloadAsync(AssetUrl(ZipName), ZipName, default));
+            Assert.Contains("does not match", ex.Message);
+            Assert.Equal(2, http.Served.Count(n => n == ZipName)); // fetched once more, then refused
+            Assert.False(File.Exists(Path.Combine(downloads, ZipName)));
+        }
+        finally { try { Directory.Delete(dir, true); } catch { } }
+    }
+
+    [Fact]
+    public async Task AnAgentZipThatMatchesItsChecksumIsAccepted()
+    {
+        var dir = TempDir();
+        try
+        {
+            var zip = "zip"u8.ToArray();
+            var (svc, _, _) = await CheckedRelease(dir, new()
+            {
+                [ZipName] = zip, [SumsName] = Encoding.UTF8.GetBytes(SumsFor((ApkName, "apk"u8.ToArray()), (ZipName, zip))),
+            });
+            var path = await svc.VerifiedDownloadAsync(AssetUrl(ZipName), ZipName, default);
+            Assert.Equal(zip, File.ReadAllBytes(path));
+        }
+        finally { try { Directory.Delete(dir, true); } catch { } }
+    }
+
+    [Fact]
+    public void NoUpdateSigningKeyIsBuiltInYet() => Assert.Null(UpdateService.SumsPublicKey); // the signature check stays off until one is
+
+    /// <summary>Serves the release JSON and each asset by its file name, and records which assets were downloaded.</summary>
+    private sealed class AssetServer(string relJson, Dictionary<string, byte[]> assets) : HttpMessageHandler
+    {
+        public System.Collections.Concurrent.ConcurrentQueue<string> Served { get; } = new();
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            var u = request.RequestUri!;
+            if (u.AbsoluteUri.EndsWith("/releases/latest"))
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(relJson, Encoding.UTF8, "application/json") });
+            var name = Uri.UnescapeDataString(u.Segments[^1]);
+            if (!assets.TryGetValue(name, out var body)) return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+            if (name != SumsName) Served.Enqueue(name);
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(body) });
+        }
+    }
+
     [Fact]
     public void WhenThePhonesReportTheCurrentAppOnlyTheOnesThatFailedAreTriedAgain()
     {
@@ -518,7 +665,10 @@ b47da3d09583268d7bacef2d4375555313bf455af8a3ab16fd4d7ee95082826e  PhoneBoxAgent-
                 {
                   "tag_name": "v{{ver}}",
                   "html_url": "https://example.invalid/release",
-                  "assets": [ { "name": "PhoneBox-{{ver}}.apk", "browser_download_url": "https://example.invalid/PhoneBox-{{ver}}.apk" } ]
+                  "assets": [
+                    { "name": "PhoneBox-{{ver}}.apk", "browser_download_url": "https://example.invalid/PhoneBox-{{ver}}.apk" },
+                    { "name": "SHA256SUMS-{{ver}}.txt", "browser_download_url": "https://example.invalid/SHA256SUMS-{{ver}}.txt" }
+                  ]
                 }
                 """;
             var svc = new UpdateService(cfg, adb, new NoopLifetime(), NullLogger<UpdateService>.Instance) { DownloadsDir = Path.Combine(dir, "dl") };

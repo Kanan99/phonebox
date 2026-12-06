@@ -216,6 +216,29 @@ jobs:
           test "$(find . -maxdepth 1 -type f -name '*.apk' | wc -l)" -eq 1
           sha256sum * > "SHA256SUMS-${{ needs.version.outputs.version }}.txt"
           cat "SHA256SUMS-${{ needs.version.outputs.version }}.txt"
+      # Signing SHA256SUMS: prepared, switched off. The checksum file sits in the same release as the files it lists, so it
+      # shows a download is intact but not who published it; a minisign signature made with a key kept outside GitHub would.
+      # The agent has the hook (UpdateService.SumsPublicKey, VerifySumsSignatureAsync) but no Ed25519 check yet, because
+      # .NET 10 has none for minisign and no crypto library is added for it. To switch this on, the maintainer:
+      #   1. generates a key pair offline: `minisign -G -W -p phonebox-update.pub -s phonebox-update.key` (-W: no password,
+      #      the secret is protected by GitHub's secret store; keep an offline backup of the .key, a lost key cannot be replaced);
+      #   2. stores the content of phonebox-update.key as the repository secret MINISIGN_SECRET_KEY;
+      #   3. uncomments this step, so releases carry SHA256SUMS-<version>.txt.minisig (one asset more: the count check above
+      #      runs before it, so it needs no change);
+      #   4. only after a release with the signature is out: puts the "RW..." line of phonebox-update.pub into
+      #      UpdateService.SumsPublicKey, adds the verifier and has SelectAssets pick up the .minisig. An agent with the key
+      #      refuses a release without a valid signature, so the order matters.
+      # - name: Sign the checksums
+      #   working-directory: dist
+      #   env:
+      #     MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+      #   run: |
+      #     v="${{ needs.version.outputs.version }}"
+      #     sudo apt-get install -y minisign
+      #     key="$RUNNER_TEMP/minisign.key"
+      #     printf '%s\n' "$MINISIGN_SECRET_KEY" > "$key"
+      #     minisign -S -s "$key" -m "SHA256SUMS-$v.txt" -x "SHA256SUMS-$v.txt.minisig" -t "PhoneBox $v SHA256SUMS"
+      #     rm -f "$key"
       - name: Release notes from CHANGELOG.md
         run: |
           v="${{ needs.version.outputs.version }}"

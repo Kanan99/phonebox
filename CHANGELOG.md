@@ -88,6 +88,9 @@
   `ws://` login also bypasses the system's HTTP proxy, which would otherwise read it. Switching **Use TLS** moves the port
   between 1883 and 8883; saved settings keep their TLS choice, and a broker without a login still connects in plain
   text, with a hint that its traffic is unencrypted. See docs/MQTT.md.
+- Security: the agent's self-update on Windows and Linux, and the phone app it installs, now need the release's
+  `SHA256SUMS` file, as the macOS app update already did. A release without it was installed unchecked; now it is
+  refused, and the Updates card in Settings › General says why. See SECURITY.md for how updates are checked.
 
 ## 0.10.4 — 2026-11-30
 
