@@ -129,4 +129,24 @@ public sealed class CodexHookTests
         }
         finally { Directory.Delete(dir, true); }
     }
+
+    [Fact]
+    public void TheHookSendsTheLocalKeyFromTheHeaderFile()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "phonebox-codex-key-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var path = Path.Combine(dir, "hooks.json");
+            Assert.Null(CodexHook.Configure(true, 18765, 30, path, "/home/dev/.config/PhoneBox/local-auth.header"));
+            var command = (string)System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(path))!["hooks"]!["PermissionRequest"]![0]!["hooks"]![0]!["command"]!;
+            Assert.Contains("http://127.0.0.1:18765" + CodexHook.Endpoint + " -H '@/home/dev/.config/PhoneBox/local-auth.header'", command);
+            Assert.True(CodexHook.Installed(path));
+            // the form from before the key is still found, so Remove takes it off
+            Assert.True(ClaudeHook.IsOurs(new System.Text.Json.Nodes.JsonObject { ["command"] = ClaudeHook.HookCommand(18765, CodexHook.Endpoint, false) }, CodexHook.Endpoint));
+            Assert.Null(CodexHook.Configure(false, 18765, 30, path));
+            Assert.False(CodexHook.Installed(path));
+        }
+        finally { Directory.Delete(dir, true); }
+    }
 }

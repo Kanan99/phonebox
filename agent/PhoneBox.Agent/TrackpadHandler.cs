@@ -116,7 +116,7 @@ public static class TrackpadHandler
 
     private static volatile bool _leftButtonDown;
 
-    public static async Task HandleWebSocketAsync(WebSocket ws, ConfigStore config, ILogger? log, CancellationToken ct)
+    public static async Task HandleWebSocketAsync(WebSocket ws, ConfigStore config, ILogger? log, CancellationToken ct, Func<bool>? ended = null)
     {
         var buffer = new byte[1024];
         try
@@ -130,6 +130,7 @@ public static class TrackpadHandler
                         await ws.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "Closing", ct);
                     break;
                 }
+                if (ended?.Invoke() == true) break; // signed out: what is still in flight is not acted on
                 if (result.MessageType == WebSocketMessageType.Text && result.Count > 0)
                 {
                     try
@@ -179,7 +180,10 @@ public static class TrackpadHandler
             try
             {
                 using var ws = await ctx.WebSockets.AcceptWebSocketAsync();
-                await HandleWebSocketAsync(ws, config, log, ctx.RequestAborted);
+                // a desktop browser's session that ends (Sign out all browsers) closes the socket: no move after that
+                using var stop = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted);
+                using var signedOut = LocalAuth.CloseOnSessionEnd(ctx, ws, stop);
+                await HandleWebSocketAsync(ws, config, log, stop.Token, () => LocalAuth.SessionEnded(ctx));
             }
             catch (OperationCanceledException) { }
             catch (WebSocketException ex)

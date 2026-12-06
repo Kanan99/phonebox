@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+- Security: the local port (`127.0.0.1:8765`) now needs a key. Any program on the computer could use it, including
+  another user's on a shared computer, a sandboxed app or a container on the host network, and read every secret in
+  the settings, change them, run shortcut commands and answer coding-agent prompts. The agent keeps a random key in
+  `local-key` next to `config.json` (owner-only), and requests send it as `X-PhoneBox-Local` (or `curl -H
+  @local-auth.header` with the file beside it). The browser signs in, again after each start of PhoneBox: the tray
+  icon, the menu bar icon, running PhoneBox again or `PhoneBoxAgent --open-settings` open the settings with a one-time
+  link (through an owner-only page,
+  never on a command line; on Linux the plain page opens and the link is printed in the terminal), and the page also
+  takes the key pasted from the file. Each browser gets a session of its own, which the page sends as a header, never as
+  a cookie (a cookie would reach every port on 127.0.0.1), and only after the agent proved it is this PhoneBox, so a
+  program that takes the port while PhoneBox is down gets nothing (sessions are kept in memory only, so such a program
+  cannot use one either); **Settings › Advanced › Sign out all browsers** ends them all, open connections included.
+  Installed Claude Code, Codex, WorkBuddy, Cursor and Pi hooks are updated to send the key at the next start (in a WSL
+  distro once it runs), and a refused hook now prints nothing, so the coding agent goes on as with PhoneBox closed.
+  **Codex users:** Codex skips a changed hook until it is trusted again, so start a new Codex session and trust the
+  PhoneBox hook in `/hooks` or Settings › Hooks after this update; the settings page reminds you. Only the settings page's own files and a bare
+  `/api/info` (version and system) stay open. The panel opened in a desktop browser (a monitor) needs that browser
+  signed in, and says so.
+  **Breaking** for local scripts: the webhook endpoints (`/api/push`, `/api/notify`, `/api/goto`, `/api/refresh`) on
+  `127.0.0.1` now need the webhook key (`Authorization: Bearer <key>` or `?token=<key>`, as from other machines) or the
+  local key, and other `/api/...` calls need the local key; without one they answer 401.
 - Work tracks: the widget now shows which work tracks are waiting on you. A session writes a status line on line 1 of
   its branch's `HANDOFF.md` (`<!-- track: state=blocked; waiting=…; decisions=2; at=… -->`); blocked tracks come first,
   are never dimmed and are counted in **N need you**. The widget is a board with one column per section (a summary when

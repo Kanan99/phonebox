@@ -22,11 +22,35 @@ public static class CodexHook
 
     public static bool Installed() => ClaudeHook.Installed(HooksPath, Endpoint);
 
-    public static string? Configure(bool install, int port, int timeoutSec) =>
-        ClaudeHook.Configure(install, port, timeoutSec, HooksPath, Endpoint);
+    /// <summary>
+    /// Codex runs a new or changed hook only once the user trusts it again (/hooks, or Settings › Hooks). When PhoneBox
+    /// itself changed the hook (it added the local key at start, see <see cref="LocalAuthHooks"/>), this file says so
+    /// until the hook is installed or removed again, or the user dismisses the note on the settings page.
+    /// </summary>
+    internal static readonly string RetrustPath = Path.Combine(AppPaths.ConfigDir, "codex-hook-retrust");
+
+    public static bool RetrustNeeded() => File.Exists(RetrustPath);
+
+    internal static void SetRetrust(bool needed, string? path = null)
+    {
+        path ??= RetrustPath;
+        try
+        {
+            if (needed) { Directory.CreateDirectory(Path.GetDirectoryName(path)!); File.WriteAllText(path, ""); }
+            else File.Delete(path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+    }
+
+    public static string? Configure(bool install, int port, int timeoutSec)
+    {
+        // a hook (re)installed or removed by the user: the note about PhoneBox's own change is answered
+        SetRetrust(false);
+        return ClaudeHook.Configure(install, port, timeoutSec, HooksPath, Endpoint, headerFile: LocalAuth.HookHeaderFile);
+    }
 
     internal static bool Installed(string path) => ClaudeHook.Installed(path, Endpoint);
 
-    internal static string? Configure(bool install, int port, int timeoutSec, string path) =>
-        ClaudeHook.Configure(install, port, timeoutSec, path, Endpoint);
+    internal static string? Configure(bool install, int port, int timeoutSec, string path, string? headerFile = null) =>
+        ClaudeHook.Configure(install, port, timeoutSec, path, Endpoint, headerFile: headerFile);
 }

@@ -187,7 +187,9 @@ The [UMIDIGI BISON extras](extras/umidigi-bison) contain the reversible, no-root
 
 Add-ons are written and maintained by their authors. PhoneBox doesn't review or ship them. They run with your own
 rights on the computer and can change PhoneBox settings through `PUT /api/settings`, so read what an add-on does
-before you install it.
+before you install it. The agent now answers them only with its local key (the `X-PhoneBox-Local` header, from
+`local-auth.header` next to `config.json`) or, for the push, notify, goto and refresh endpoints, the webhook key: an
+add-on written before that needs an update.
 
 | Add-on | What it does | What it sends outside the PC |
 |---|---|---|

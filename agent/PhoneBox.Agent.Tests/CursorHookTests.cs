@@ -458,6 +458,23 @@ public sealed class CursorHookTests : IDisposable
         Assert.True(CursorHook.IsOurs(new System.Text.Json.Nodes.JsonObject { ["command"] = CursorHook.HookCommand(8765, windows: true) }));
     }
 
+    [Fact]
+    public void BothFormsSendTheLocalKeyAndStayOurs()
+    {
+        var curl = CursorHook.HookCommand(18765, windows: false, "/home/dev/Application Support/local-auth.header");
+        Assert.Contains("-H '@/home/dev/Application Support/local-auth.header'", curl);
+        Assert.EndsWith("|| true", curl);
+        var ps = CursorHook.HookCommand(18765, windows: true, @"C:\Users\Dev\AppData\Roaming\PhoneBox\local-auth.header");
+        Assert.Contains(@"-Headers @{ 'X-PhoneBox-Local' = ((Get-Content -Raw -LiteralPath 'C:\Users\Dev\AppData\Roaming\PhoneBox\local-auth.header') -split ':', 2)[1].Trim() }", ps);
+        Assert.EndsWith("catch { }; exit 0", ps); // a header file that cannot be read fails open like a closed agent
+        foreach (var c in new[] { curl, ps })
+            Assert.True(CursorHook.IsOurs(new System.Text.Json.Nodes.JsonObject { ["command"] = c }));
+        var path = Path.Combine(_dir, "hooks.json");
+        Assert.Null(CursorHook.ConfigureAll(true, 18765, 30, [(path, false)], "/k/local-auth.header"));
+        Assert.True(CursorHook.Installed(path));
+        Assert.Contains("-H '@/k/local-auth.header'", File.ReadAllText(path));
+    }
+
     // runs the Windows hook command in a PowerShell; null when that PowerShell is not installed
     private static async Task<(int ExitCode, string Output)?> RunWindowsHook(string shell, string command, string stdin)
     {
@@ -499,10 +516,11 @@ public sealed class CursorHookTests : IDisposable
         using var listener = new System.Net.HttpListener();
         listener.Prefixes.Add($"http://127.0.0.1:{port}/");
         listener.Start();
-        string? received = null;
+        string? received = null, key = null;
         var serve = Task.Run(async () =>
         {
             var ctx = await listener.GetContextAsync();
+            key = ctx.Request.Headers[LocalAuth.Header];
             using (var reader = new StreamReader(ctx.Request.InputStream, System.Text.Encoding.UTF8)) received = await reader.ReadToEndAsync();
             var answer = System.Text.Encoding.UTF8.GetBytes("""{"permission":"allow"}""");
             ctx.Response.ContentType = "application/json";
@@ -510,7 +528,9 @@ public sealed class CursorHookTests : IDisposable
             ctx.Response.Close();
         });
 
-        var command = CursorHook.HookCommand(port, windows: true);
+        // the local key comes from its header file, read when the hook runs (a quote in the path must not break it)
+        var auth = LocalAuth.Load(Path.Combine(_dir, "O'Neil"), port);
+        var command = CursorHook.HookCommand(port, windows: true, auth.HeaderFile);
         var run = await RunWindowsHook(shell, pipeline ? "'" + request.Replace("'", "''") + "' | & { " + command + " }" : command,
             pipeline ? "" : request);
         if (run is not { } r) return; // that PowerShell is not installed here
@@ -518,6 +538,7 @@ public sealed class CursorHookTests : IDisposable
         Assert.Equal(0, r.ExitCode);
         Assert.Equal("""{"permission":"allow"}""", r.Output);
         Assert.Equal(request, received!.Trim());
+        Assert.Equal(LocalAuth.ReadKey(auth.KeyFile), key);
     }
 
     [Theory]

@@ -664,8 +664,9 @@ main() {
     done
     if [ "$up" = 1 ]; then
       ok "PhoneBox is running: settings at $settings_url"
-      if [ "$os" = osx ]; then open "$settings_url" >/dev/null 2>&1 || true
-      elif [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && have xdg-open; then (xdg-open "$settings_url" >/dev/null 2>&1 &) || true; fi
+      # the agent opens them itself: on macOS signed in with its local key; on Linux it prints the sign-in link here
+      if [ "$os" = osx ]; then "$app/PhoneBoxAgent" --open-settings >/dev/null 2>&1 || true
+      else "$app/PhoneBoxAgent" --open-settings >/dev/null || true; fi
     else
       caution "The agent did not answer. Its log: $(dirname "$app")/agent.log"
     fi

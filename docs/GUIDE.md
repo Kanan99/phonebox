@@ -301,7 +301,8 @@ A seek bar, a volume slider or a page number needs a number, not just a tap. Giv
 ```
 
 From a script or another program on the computer, the same run is `POST /api/run/seek?value=37`
-(`curl -X POST "http://127.0.0.1:8765/api/run/seek?value=37"`). What happens with the number:
+(`curl -X POST "http://127.0.0.1:8765/api/run/seek?value=37" -H @"<settings folder>/local-auth.header"`, with the
+agent's local key, see [Webhooks](#webhooks)). What happens with the number:
 
 - **Checked on the computer.** The agent takes only a plain number: digits with an optional `-` and decimal part (up
   to 12 decimals), no `+`, exponent, spaces or thousands separators. It must be from the lowest to the highest
@@ -408,7 +409,9 @@ Save stays one action for every change made anywhere on the page.
 - **The panel on a monitor:** `http://127.0.0.1:8765/panel/?device=monitor` (any name of letters and digits, up to 32 of them) opens the
   panel in a browser as a device of its own. It shows up under **Phones** once it has loaded, so it can get its own
   pages and home page there, like a phone; without `?device=` the browser shows every page and follows the global
-  home page.
+  home page. That browser must be signed in with PhoneBox's local key, again after each start of PhoneBox: open the
+  settings in it (from the tray icon's link, or `http://127.0.0.1:8765/` with the key pasted from `local-key`); until
+  then the panel says so.
 - **Photo frame** (in General): the Photo frame widget shows a folder on this computer, or one album of an Immich
   server: enter its address and an API key with the `album.read`, `asset.read` and `asset.view` permissions, press
   **Load albums** and pick one. The Immich source has been tested with Immich 3.4.2 (and earlier with 3.4.1); other versions may work.
@@ -565,7 +568,9 @@ When Codex asks for permission (run a command, edit a file, use an MCP tool…),
 operation with **Allow** and **Deny**. Turn it on in **Settings › General › AI coding agent permission prompts** and
 install the Codex hook. PhoneBox adds a `PermissionRequest` command hook to `~/.codex/hooks.json`, preserving other
 hooks and keeping a backup next to the file. Codex requires new or changed hooks to be reviewed once: start a new
-Codex session and trust the PhoneBox hook from `/hooks` (CLI) or **Settings › Hooks** (desktop app). Requires a Codex
+Codex session and trust the PhoneBox hook from `/hooks` (CLI) or **Settings › Hooks** (desktop app). When PhoneBox
+changes an installed Codex hook itself (as the update that added the local key does), the settings page says so next to
+the hook: trust it again the same way. Requires a Codex
 release with `PermissionRequest` command hooks (tested with Codex 0.170.0; on older builds that gate hooks behind a
 feature flag, enable `codex_hooks = true` under `[features]` in `~/.codex/config.toml`).
 
@@ -732,19 +737,21 @@ the answer is logged or kept.
 
 ## Webhooks
 
-The agent accepts data as well as serving it, so anything that can make an HTTP request can put things on the panel:
+The agent accepts data as well as serving it, so anything that can make an HTTP request can put things on the panel.
+Each request carries the **webhook key** (Settings › Webhooks; the examples there have it filled in):
 
 ```sh
-curl -X POST http://127.0.0.1:8765/api/push/temperature -d 21.5                     # shown by a "Pushed value" widget with key "temperature"
-curl -X POST http://127.0.0.1:8765/api/push/build -H "Content-Type: application/json" \
+KEY="Authorization: Bearer <webhook key>"
+curl -X POST http://127.0.0.1:8765/api/push/temperature -H "$KEY" -d 21.5           # shown by a "Pushed value" widget with key "temperature"
+curl -X POST http://127.0.0.1:8765/api/push/build -H "$KEY" -H "Content-Type: application/json" \
      -d '{"value":"passed","sub":"main · 3m 12s"}'
-curl -X POST "http://127.0.0.1:8765/api/push/door?ttl=600" -d open                    # expires after 10 minutes
-curl -X POST http://127.0.0.1:8765/api/notify -H "Content-Type: application/json" \
+curl -X POST "http://127.0.0.1:8765/api/push/door?ttl=600" -H "$KEY" -d open          # expires after 10 minutes
+curl -X POST http://127.0.0.1:8765/api/notify -H "$KEY" -H "Content-Type: application/json" \
      -d '{"title":"Deploy","text":"Production is live","level":"ok","page":"feeds"}' # toast + vibration (+ switch page)
-curl -X POST http://127.0.0.1:8765/api/goto/music                                     # switch the phone to a page (id or number)
-curl -X POST "http://127.0.0.1:8765/api/goto/music?countdown=0"                        # …without the on-screen countdown
-curl -X POST http://127.0.0.1:8765/api/goto/next                                       # one page forward (or /api/goto/prev back)
-curl -X POST http://127.0.0.1:8765/api/refresh                                        # refresh quotas/GitHub and the panel now (?reload=1 reloads it)
+curl -X POST http://127.0.0.1:8765/api/goto/music -H "$KEY"                           # switch the phone to a page (id or number)
+curl -X POST "http://127.0.0.1:8765/api/goto/music?countdown=0" -H "$KEY"              # …without the on-screen countdown
+curl -X POST http://127.0.0.1:8765/api/goto/next -H "$KEY"                             # one page forward (or /api/goto/prev back)
+curl -X POST http://127.0.0.1:8765/api/refresh -H "$KEY"                              # refresh quotas/GitHub and the panel now (?reload=1 reloads it)
 ```
 
 | Payload field | Meaning |
@@ -759,9 +766,12 @@ Notifications take `title`, `text`, `level`, `vibrate`, `seconds`, `wake` (light
 `GET /api/push` lists the values and `DELETE /api/push/<key>` removes one; values survive restarts. The messages of an MQTT
 topic can fill a key as well: see [MQTT.md](MQTT.md#subscriptions).
 
-From this PC no key is needed. With Wi-Fi on, other machines on the network or Tailscale can use the same endpoints
-on `https://<pc>:8766` with the **webhook key** from the settings (`Authorization: Bearer <key>`, or `?token=<key>`
-for senders that cannot set headers). That key opens only the webhook endpoints, never the phone API.
+The webhook key goes in `Authorization: Bearer <key>`, or in `?token=<key>` for senders that cannot set headers. On
+this PC the agent's local key works too: `curl -H @"<settings folder>/local-auth.header" …`, where the settings folder
+is the one with `config.json` (`%APPDATA%\PhoneBox`, `~/.config/PhoneBox` or `~/Library/Application Support/PhoneBox`).
+Without either key the agent answers 401: earlier versions took webhooks from this PC with no key, so a script written
+for them needs one of the two now. With Wi-Fi on, other machines on the network or Tailscale can use the same endpoints
+on `https://<pc>:8766` with the webhook key. That key opens only the webhook endpoints, never the phone API.
 
 To show whether a GitHub Copilot CLI session is working or waiting for you (also from WSL2), see the
 [Copilot CLI guide](COPILOT-CLI.md).
@@ -826,6 +836,12 @@ disconnected and come back, or the receiver has been plugged in again.
 
 - The agent listens on `127.0.0.1` only. Requests with a foreign `Host` header (DNS rebinding) or a cross-site
   `Origin` (CSRF) are rejected; only the settings page itself is accepted from browsers.
+- Even there, requests need the agent's **local key** (in `local-key` next to `config.json`, readable only by your
+  user), so other users of the computer, sandboxed apps and containers cannot use the agent. The browser signs in
+  through the link the tray icon (menu bar icon, or a second start of PhoneBox) opens, the link printed in the
+  terminal, or with the key pasted into the page. After PhoneBox restarts, sign in again the same way: sessions are
+  kept in memory only. **Settings › Advanced › Sign out all browsers** ends every browser's session. The coding-agent hooks read the
+  key from `local-auth.header` when they run; webhooks take the webhook key.
 - The optional Wi-Fi port (8766) only serves the panel API, only over TLS pinned to the paired certificate, and only
   with the paired key. Settings, shortcut tests and pairing stay local. **New key** in the settings unpairs all phones.
 - The phone only ever sends a shortcut **id** (and, for a key that takes one, a number the agent checks and writes

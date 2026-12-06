@@ -537,7 +537,8 @@ function Install-PhoneBox {
             }
             if ($up) {
                 Write-Ok "PhoneBox is running: settings at $SettingsUrl (also from the tray icon)"
-                try { Start-Process $SettingsUrl } catch { }
+                # the agent opens them itself, with a link that signs the browser in with its local key
+                try { Start-Process -FilePath $exe -ArgumentList '--open-settings' } catch { }
             } elseif ($blocked) {
                 # explained above
             } elseif (-not (Test-Path $exe)) {

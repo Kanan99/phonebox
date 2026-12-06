@@ -53,6 +53,29 @@ public sealed class PiHookTests
     }
 
     [Fact]
+    public void TheExtensionSendsTheLocalKeyReadWhenItAsks()
+    {
+        var dir = TempDir("key");
+        try
+        {
+            var path = Path.Combine(dir, "extensions", PiHook.FileName);
+            var header = Path.Combine(dir, "it's \"here\"", "local-auth.header");
+            Assert.Null(PiHook.Configure(true, 18765, 30, path, PiHook.PiSource, header));
+            var text = File.ReadAllText(path);
+            // the path as a JSON (so JavaScript) string, read at request time, sent as the header
+            Assert.Contains("const PHONEBOX_LOCAL_AUTH: string | null = " + JsonSerializer.Serialize(header) + ";", text);
+            Assert.Contains("readFileSync(PHONEBOX_LOCAL_AUTH, \"utf8\")", text);
+            Assert.Contains("headers[\"x-phonebox-local\"]", text);
+            Assert.True(PiHook.Installed(path));
+            // without one (the form from before the key) it is still PhoneBox's file
+            Assert.Null(PiHook.Configure(true, 18765, 30, path, PiHook.PiSource));
+            Assert.Contains("const PHONEBOX_LOCAL_AUTH: string | null = null;", File.ReadAllText(path));
+            Assert.True(PiHook.Installed(path));
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
     public void InstallWithNoAgentFolderFailsNamingBothFolders()
     {
         var dir = TempDir("missing");

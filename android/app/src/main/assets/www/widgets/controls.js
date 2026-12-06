@@ -1,4 +1,4 @@
-import { API, PANEL_HEADERS, api, applyState, bridge, buzz, curPage, D, dimmed, evSeq, fmtTime, h, en, haptic, icon, idle, nightOn, pages, toast, store, t, tp, tpv } from '../main.js';
+import { API, PANEL_HEADERS, provenSession, api, applyState, bridge, buzz, curPage, D, dimmed, evSeq, fmtTime, h, en, haptic, icon, idle, nightOn, pages, toast, store, t, tp, tpv } from '../main.js';
 import { W } from '../registry.js';
 
 let cached = null, at = 0, epoch = 0, pending = null, cachedLevels = false, pendingLevels = false;
@@ -958,15 +958,22 @@ W.trackpad = {
     }
 
     let ws = null, destroyed = false, reconnectTimer = null;
-    function getWsUrl() {
+    async function getWsUrl() {
       const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-      if (location.host && !location.host.includes('androidplatform.net')) return `${proto}//${location.host}/api/trackpad`;
+      // a WebSocket cannot send headers: in a desktop browser the session token goes along as ?s=, once the agent proved
+      // it is PhoneBox (see main.js)
+      if (location.host && !location.host.includes('androidplatform.net')) {
+        const token = await provenSession();
+        return `${proto}//${location.host}/api/trackpad` + (token ? '?s=' + encodeURIComponent(token) : '');
+      }
       return 'ws://127.0.0.1:8765/api/trackpad';
     }
-    function connectWs() {
+    async function connectWs() {
       if (destroyed || (bridge && typeof bridge.trackpad === 'function')) return;
       try {
-        ws = new WebSocket(getWsUrl());
+        const url = await getWsUrl();
+        if (destroyed) return;
+        ws = new WebSocket(url);
         ws.onclose = () => { if (!destroyed) reconnectTimer = setTimeout(connectWs, 2000); };
         ws.onerror = () => { try { ws.close(); } catch (_) {} };
       } catch (_) {

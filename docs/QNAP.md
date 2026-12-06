@@ -82,14 +82,19 @@ again, which starts the agent. That takes a few seconds.
 
 ## 2. Open the settings
 
-The settings page has no password because only programs on the same computer can reach it, here the NAS. Reach it
-through an SSH tunnel from your computer:
+Only programs on the same computer can reach the settings page, here the NAS, and they need the agent's local key.
+Reach it through an SSH tunnel from your computer:
 
 ```sh
 ssh -L 8765:127.0.0.1:8765 <nas-user>@<nas-ip>
 ```
 
-Then open <http://127.0.0.1:8765> in a browser on your computer, and close the SSH session when you are done. Keep the
+Then open <http://127.0.0.1:8765> in a browser on your computer. The first time, the page asks for the agent's local
+key: it is the file `/share/Container/phonebox/config/local-key` on the NAS (the sign-in box shows its path inside the
+container, `/home/phonebox/.config/PhoneBox/local-key`). Paste what `ssh <nas-user>@<nas-ip> cat
+/share/Container/phonebox/config/local-key` prints. Or run `docker exec -it -u phonebox phonebox
+/home/phonebox/.local/share/PhoneBox/app/PhoneBoxAgent --open-settings` on the NAS and open the link it prints, through
+the tunnel (it works once, within ten minutes). The browser stays signed in until the agent restarts (an update, Restart to apply). Close the SSH session when you are done. Keep the
 local port 8765: the agent refuses changes from any other address, so with another port the page loads but cannot
 save. If PhoneBox also runs on your computer it holds that port; quit it while the tunnel is open.
 

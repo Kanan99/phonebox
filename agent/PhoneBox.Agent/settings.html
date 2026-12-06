@@ -1226,6 +1226,108 @@ const h = (tag, attrs = {}, ...kids) => {
   return e;
 };
 
+// The agent answers the API only with its local key. A signed-in browser holds a session token in this page's own
+// storage (scoped to 127.0.0.1 and this port, unlike a cookie, which every port on 127.0.0.1 would get). A login link
+// hands the page a one-time code (#c=…), which it trades for the token; the sign-in box gets it from the login answer.
+// Every same-origin API call sends it as a header, so the calls below need no change. Before each one, the agent proves
+// it is this PhoneBox (POST /api/local/hello: an HMAC only the agent that made the session can compute; calls made at the
+// same moment share one): another user's program that took the port while PhoneBox was down gets nothing. Sessions end
+// when PhoneBox stops, so after a restart the page asks to sign in again. Without a session a call answers 401 "local-key": the sign-in box comes up once, and the call never
+// settles, so nothing goes on with settings that could not be read. Signing in reloads the page.
+{
+  const SESSION = 'phonebox.localSession', TOKEN = /^[A-Za-z0-9_-]{43}$/;
+  const plainFetch = window.fetch.bind(window);
+  const enc = (text) => new TextEncoder().encode(text);
+  const b64 = (bytes) => btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  const hex = (bytes) => Array.from(bytes, (x) => x.toString(16).padStart(2, '0')).join('');
+  // a value that is not a token (a page elsewhere can put anything in the address: #c=…) is never kept or sent
+  const stored = () => { try { const v = localStorage.getItem(SESSION); if (v && !TOKEN.test(v)) { localStorage.removeItem(SESSION); return null; } return v; } catch (_) { return null; } };
+  const keep = (token) => { try { if (token && TOKEN.test(token)) localStorage.setItem(SESSION, token); else localStorage.removeItem(SESSION); } catch (_) {} };
+  const json = { 'Content-Type': 'application/json' };
+  // 'ok', 'ended' (the agent has no such session) or 'other' (whatever answered cannot prove it is this PhoneBox)
+  const hello = async (keyBytes, ask) => {
+    const nonce = b64(crypto.getRandomValues(new Uint8Array(24)));
+    const r = await plainFetch('/api/local/hello', { method: 'POST', headers: json, body: JSON.stringify({ nonce, ...ask }) });
+    if (r.status === 401) return 'ended';
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const proof = (await r.json().catch(() => null))?.proof;
+    const key = await crypto.subtle.importKey('raw', keyBytes, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+    return proof === b64(new Uint8Array(await crypto.subtle.sign('HMAC', key, enc('phonebox-hello:' + nonce)))) ? 'ok' : 'other';
+  };
+  const proveSession = async (token) => {
+    const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', enc(token)));
+    return hello(hash, { hint: hex(hash).slice(0, 8) });
+  };
+  let asked = false, proving = null;
+  const notPhoneBox = () => {
+    if (asked) return;
+    asked = true;
+    document.body.append(h('div', { class: 'modal', role: 'alertdialog', 'aria-modal': 'true' }, h('div', { class: 'modal-box', style: { width: 'min(560px, 100%)' } },
+      h('h3', {}, tc('This is not your PhoneBox')),
+      h('p', {}, tc('Another program answers on this port, so nothing was sent to it. Quit that program, start PhoneBox again, then reload this page. Do not type the key here until then.')))));
+  };
+  // the token, once the agent proved itself for this call (a proof is never reused for a later one); null without one
+  // (the call then goes without, and 401 asks to sign in)
+  const provenToken = async () => {
+    const token = stored();
+    if (!token) return null;
+    proving ??= proveSession(token).finally(() => { proving = null; });
+    const result = await proving;
+    if (result === 'ended') { keep(null); return null; }
+    if (result === 'other') { notPhoneBox(); throw new Error('not PhoneBox'); }
+    return token;
+  };
+  // a login link's one-time code: traded for a token, which replaces the stored one only once the agent proved it
+  const exchanged = (async () => {
+    const m = /^#c=([A-Za-z0-9_-]{43})$/.exec(location.hash);
+    if (!location.hash.startsWith('#c=')) return;
+    history.replaceState(null, '', location.pathname + location.search);
+    if (!m) return;
+    const r = await plainFetch('/api/local/login', { method: 'POST', headers: json, body: JSON.stringify({ code: m[1] }) }).catch(() => null);
+    const token = r?.ok ? (await r.json().catch(() => null))?.session : null;
+    if (token && TOKEN.test(token) && await proveSession(token).catch(() => null) === 'ok') keep(token);
+  })();
+  const isApi = (input) => {
+    const url = new URL(input instanceof Request ? input.url : String(input), location.href);
+    return url.origin === location.origin && /^\/(agent\/)?api(\/|$)/.test(url.pathname) && !url.pathname.startsWith('/api/local/hello');
+  };
+  const signIn = (keyFile) => {
+    const field = h('input', { type: 'password', autocomplete: 'off', placeholder: tc('Local key'), style: { width: '100%' } });
+    const form = h('form', { class: 'row', style: { gap: '8px', marginTop: '10px', flexWrap: 'nowrap' } }, field, h('button', { class: 'btn primary', type: 'submit' }, tc('Sign in')));
+    form.onsubmit = async (e) => {
+      e.preventDefault();
+      const key = field.value.trim();
+      // the agent proves it holds this key before the key is sent: a wrong key and another program both fail here
+      const known = await hello(enc(key), { key: true }).catch(() => null);
+      if (known !== 'ok') { toast(tc('That is not the key of the PhoneBox on this port.'), true); return; }
+      const r = await plainFetch('/api/local/login', { method: 'POST', headers: json, body: JSON.stringify({ key }) }).catch(() => null);
+      if (r?.ok) { keep((await r.json().catch(() => null))?.session); location.replace('/'); }
+      else toast(r?.status === 429 ? tc('Too many tries: wait a minute.') : tc('That is not the key.'), true);
+    };
+    document.body.append(h('div', { class: 'modal', role: 'dialog', 'aria-modal': 'true' }, h('div', { class: 'modal-box', style: { width: 'min(560px, 100%)' } },
+      h('h3', {}, tc('Sign in to PhoneBox')),
+      h('p', {}, tc("This page needs PhoneBox's local key, again each time PhoneBox has restarted. Open the settings from the PhoneBox tray icon, or run PhoneBox again, or paste the key from this file:")),
+      h('code', { style: { wordBreak: 'break-all' } }, keyFile), form)));
+    field.focus();
+  };
+  window.fetch = async (input, init) => {
+    if (!isApi(input)) return plainFetch(input, init);
+    await exchanged;
+    const token = await provenToken();
+    let headers = init?.headers ?? (input instanceof Request ? input.headers : undefined);
+    if (token) { headers = new Headers(headers); headers.set('X-PhoneBox-Local-Session', token); }
+    const r = await plainFetch(input, { ...init, headers });
+    if (r.status !== 401) return r;
+    const body = await r.clone().json().catch(() => null);
+    if (body?.error !== 'local-key') return r;
+    keep(null); // ended (Sign out all browsers, a new key): sign in again
+    if (!asked) { asked = true; signIn(body.keyFile || ''); }
+    return new Promise(() => {});
+  };
+  // the cookie that lets <img> tags (the panel preview's icons and pictures) load: only those pictures, never the API
+  exchanged.then(() => { if (stored()) window.fetch('/api/local/img-cookie', { method: 'POST' }).catch(() => {}); });
+}
+
 // Interface chrome uses Lucide icons (https://lucide.dev, ISC license) inlined below, so the page
 // works offline and needs no icon font on old WebViews. ISC license text:
 // Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2022 as part of Feather (MIT).
@@ -3843,19 +3945,24 @@ function renderWebhooks(lan) {
   const local = `http://127.0.0.1:${location.port || 8765}`;
   const host = lan?.active && lan.hosts?.length ? `https://${lan.hosts[0]}:${lan.port}` : null;
   const token = cfg.lan?.webhookToken || '';
-  const ex = [
-    [t('s.wh.exNumber'), `curl -X POST ${local}/api/push/temperature -d 21.5`],
-    [t('s.wh.exStatus'), `curl -X POST ${local}/api/push/build -H "Content-Type: application/json" -d "{\\"value\\":\\"passed\\",\\"sub\\":\\"main · 3m 12s\\"}"`],
-    [t('s.wh.exList'), `curl -X POST ${local}/api/push/todo -H "Content-Type: application/json" -d "[\\"Ship 0.6.2\\",\\"Buy milk\\"]"`],
-    [t('s.wh.exTtl'), `curl -X POST "${local}/api/push/door?ttl=600" -d open`],
-    [t('s.wh.exNotify'), `curl -X POST ${local}/api/notify -H "Content-Type: application/json" -d "{\\"title\\":\\"Deploy\\",\\"text\\":\\"Production is live\\",\\"level\\":\\"ok\\"}"`],
-    [t('s.wh.exGoto'), `curl -X POST ${local}/api/goto/music`],
-    [t('s.wh.exGotoNext'), `curl -X POST ${local}/api/goto/next`],
-    [t('s.wh.exRefresh'), `curl -X POST ${local}/api/refresh`],
-    ['PowerShell', `Invoke-RestMethod -Method Post ${local}/api/push/cpu-fan -Body 1450`],
-  ];
+  // the local port needs a key too: the webhook key, shortened on screen and whole in what is copied
+  const ex = (key) => {
+    const auth = `-H "Authorization: Bearer ${key}"`;
+    return [
+      [t('s.wh.exNumber'), `curl -X POST ${local}/api/push/temperature -d 21.5 ${auth}`],
+      [t('s.wh.exStatus'), `curl -X POST ${local}/api/push/build -H "Content-Type: application/json" -d "{\\"value\\":\\"passed\\",\\"sub\\":\\"main · 3m 12s\\"}" ${auth}`],
+      [t('s.wh.exList'), `curl -X POST ${local}/api/push/todo -H "Content-Type: application/json" -d "[\\"Ship 0.6.2\\",\\"Buy milk\\"]" ${auth}`],
+      [t('s.wh.exTtl'), `curl -X POST "${local}/api/push/door?ttl=600" -d open ${auth}`],
+      [t('s.wh.exNotify'), `curl -X POST ${local}/api/notify -H "Content-Type: application/json" -d "{\\"title\\":\\"Deploy\\",\\"text\\":\\"Production is live\\",\\"level\\":\\"ok\\"}" ${auth}`],
+      [t('s.wh.exGoto'), `curl -X POST ${local}/api/goto/music ${auth}`],
+      [t('s.wh.exGotoNext'), `curl -X POST ${local}/api/goto/next ${auth}`],
+      [t('s.wh.exRefresh'), `curl -X POST ${local}/api/refresh ${auth}`],
+      ['PowerShell', `Invoke-RestMethod -Method Post ${local}/api/push/cpu-fan -Body 1450 -Headers @{ Authorization = 'Bearer ${key}' }`],
+    ];
+  };
+  const shown = ex(token ? token.slice(0, 6) + '…' : '<webhook key>'), copied = ex(token || '<webhook key>');
   // the label is not called `t`: that name is the translation helper, and shadowing it made these examples throw
-  $('whExamples').replaceChildren(...ex.map(([label, c]) => h('div', { class: 'ex' }, h('span', {}, label), h('code', { class: 'cmdline', title: t('s.wh.clickToCopy'), onclick: () => { navigator.clipboard?.writeText(c); toast(t('s.wh.copied')); } }, c))));
+  $('whExamples').replaceChildren(...shown.map(([label, c], i) => h('div', { class: 'ex' }, h('span', {}, label), h('code', { class: 'cmdline', title: t('s.wh.clickToCopy'), onclick: () => { navigator.clipboard?.writeText(copied[i][1]); toast(t('s.wh.copied')); } }, c))));
   $('whLan').replaceChildren(host
     ? h('div', {}, h('p', { class: 'hint', style: { marginTop: 0 } }, t('s.wh.lanHint')),
       h('div', { class: 'row', style: { gap: '8px', margin: '0 0 8px' } }, h('code', {}, token ? token.slice(0, 6) + '…' : tc('(generated on save)')),
@@ -3863,7 +3970,7 @@ function renderWebhooks(lan) {
         h('button', { class: 'btn sm', onclick: () => { cfg.lan = { ...(cfg.lan || {}), webhookToken: '' }; changed(); toast(t('s.js.webhookKeyOnSave')); } }, t('s.k.newKey'))),
       h('code', { class: 'cmdline', onclick: () => { navigator.clipboard?.writeText(`curl -k -X POST ${host}/api/push/temperature -H "Authorization: Bearer ${token}" -d 21.5`); toast(t('s.wh.copied')); } },
         `curl -k -X POST ${host}/api/push/temperature -H "Authorization: Bearer ${token.slice(0, 6)}…" -d 21.5`))
-    : h('p', { class: 'hint', style: { margin: 0 } }, tc('Turn on "Wi-Fi & Tailscale" in General to accept webhooks from other machines too. From this PC no token is needed.')));
+    : h('p', { class: 'hint', style: { margin: 0 } }, tc('Turn on "Wi-Fi & Tailscale" in General to accept webhooks from other machines too. From this PC they take the same webhook key.')));
 }
 
 async function loadPushed() {
@@ -4965,11 +5072,23 @@ async function loadInfo() {
       btn.dataset.installed = hk.installed ? '1' : '';
     }
     $('codexHookTrust').style.display = codexHook.installed ? '' : 'none';
+    // PhoneBox changed the Codex hook itself (it added the local key): Codex skips it until it is trusted again
+    $('codexHookRetrust')?.remove();
+    if (codexHook.retrustNeeded) $('codexHookTrust').after(h('p', { class: 'hint', id: 'codexHookRetrust', style: { margin: '-6px 0 12px 100px', color: 'var(--warn)' } },
+      tc('PhoneBox updated the Codex hook: start a new Codex session and trust it again.'), ' ',
+      h('button', { class: 'btn sm', onclick: async () => { await fetch('/api/codex/hook/retrust', { method: 'DELETE' }).catch(() => null); $('codexHookRetrust')?.remove(); } }, tc('Done'))));
     $('info').replaceChildren(
       h('dt', { id: 'advancedVersionLabel' }, tc('Version')), h('dd', {}, i.version),
       h('dt', {}, t('s.adv.settingsFile')), h('dd', {}, h('code', {}, i.configPath)),
       h('dt', {}, t('s.adv.log')), h('dd', {}, h('code', {}, i.logPath)),
-      h('dt', {}, 'adb'), h('dd', {}, i.adb || '—'));
+      h('dt', {}, 'adb'), h('dd', {}, i.adb || '—'),
+      // every browser signed in with the local key, this one too, has to sign in again
+      h('dt', {}, tc('Browsers')), h('dd', {}, h('button', { class: 'btn sm', onclick: async () => {
+        if (!confirm(tc('Sign out every browser, this one too?'))) return;
+        const r = await fetch('/api/local/logout-all', { method: 'POST' }).catch(() => null);
+        if (r && !r.ok) { toast(tc('The agent could not save that: the browsers may be signed in again after a restart.'), true); return; }
+        location.reload();
+      } }, tc('Sign out all browsers'))));
   } catch (_) {}
 }
 

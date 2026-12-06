@@ -6,7 +6,8 @@ namespace PhoneBox.Agent;
 /// <list type="bullet">
 /// <item>Local port (127.0.0.1 only): the Host check blocks DNS rebinding; from browsers only the settings page itself (same
 /// origin) is accepted (no CSRF). The phone bridge's paths are refused here: nothing on this computer needs them, and any
-/// local process (another user's, a sandboxed app with network access) could otherwise read every copy.</item>
+/// local process (another user's, a sandboxed app with network access) could otherwise read every copy. For the same
+/// reason everything else needs the local key, or the cookie a browser gets for it (see <see cref="LocalAuth"/>).</item>
 /// <item>The phone's USB tunnel ends on a port of its own (UsbLink): every app on the phone can reach the tunnel, so it is
 /// TLS with the certificate the app pins (handed over adb), needs the key the PhoneBox app made (read over adb), and serves
 /// only the phone API.</item>
@@ -16,7 +17,7 @@ namespace PhoneBox.Agent;
 /// <param name="lanPort">The Wi-Fi listener's port, or null when the agent did not open one.</param>
 /// <param name="spotifyCallback">True for the browser's return from the Spotify sign-in, which a foreign site starts.</param>
 internal sealed class RequestGate(int localPort, string[] sameOrigins, UsbLink usb, int? lanPort, ConfigStore config,
-    Func<HttpContext, bool> spotifyCallback, ILogger log)
+    Func<HttpContext, bool> spotifyCallback, ILogger log, LocalAuth localAuth)
 {
     /// <summary>
     /// True when the request came from the iOS companion app, either by the explicit <c>X-PhoneBox-Platform: ios</c>
@@ -63,6 +64,7 @@ internal sealed class RequestGate(int localPort, string[] sameOrigins, UsbLink u
     public async Task InvokeAsync(HttpContext ctx, Func<Task> next)
     {
         var origin = ctx.Request.Headers.Origin.ToString();
+        IDisposable? session = null; // a browser session's request ends when the session does
         if (ctx.Connection.LocalPort == usb.Port && ctx.Request.IsHttps)
         {
             // the phone over USB: only with its app's key, and only the paths the phone uses
@@ -105,6 +107,17 @@ internal sealed class RequestGate(int localPort, string[] sameOrigins, UsbLink u
                 ctx.Response.StatusCode = StatusCodes.Status403Forbidden;
                 return;
             }
+            var admission = await localAuth.AdmitAsync(ctx, spotifyCallback(ctx), config.Get().Lan);
+            if (admission == LocalAuth.Admission.Answered) return;
+            if (admission == LocalAuth.Admission.Open)
+            {
+                // let in without the local key (the page's files, a webhook with its own key): it must not act as the phone
+                ctx.Response.Headers.CacheControl = "no-store";
+                ctx.Response.Headers["X-Frame-Options"] = ctx.Request.Path.StartsWithSegments("/panel") ? "SAMEORIGIN" : "DENY";
+                await next();
+                return;
+            }
+            session = localAuth.BindToSession(ctx);
         }
         // any request from the app shows the phone is there, not only a state poll: an app on the live stream polls
         // nothing, and a stream that is not yet (or no longer) open must not hide the phone from a permission prompt (#497)
@@ -123,6 +136,6 @@ internal sealed class RequestGate(int localPort, string[] sameOrigins, UsbLink u
         ctx.Response.Headers.CacheControl = "no-store";
         // only the panel may be framed, and only by the settings page itself (the live preview)
         ctx.Response.Headers["X-Frame-Options"] = ctx.Request.Path.StartsWithSegments("/panel") ? "SAMEORIGIN" : "DENY";
-        await next();
+        using (session) await next();
     }
 }

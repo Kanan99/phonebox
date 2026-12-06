@@ -14,8 +14,9 @@ is read and thrown away, never parsed. Only the Python standard library is used.
 Settings (environment variables):
     PHONEBOX_URL                http://127.0.0.1:8765 (default; Windows, macOS, Linux, WSL2 with mirrored networking)
                                 or https://<windows-host>:8766 (WSL2 with NAT networking, through the Wi-Fi port)
-    PHONEBOX_WEBHOOK_KEY        the webhook key, needed for https only ...
-    PHONEBOX_WEBHOOK_KEY_FILE   ... or a file holding it (default ~/.config/phonebox/webhook-key)
+    PHONEBOX_WEBHOOK_KEY        the webhook key ...
+    PHONEBOX_WEBHOOK_KEY_FILE   ... or a file holding it (default ~/.config/phonebox/webhook-key); over http without
+                                one, the agent's own local key is read from its config folder
     PHONEBOX_CERT_SHA256        the SHA-256 fingerprint of the agent's certificate, needed for https
     PHONEBOX_PUSH_KEY           the key of the pushed value (default copilot)
 """
@@ -42,7 +43,7 @@ def setting(name, default=""):
     return os.environ.get(name, "").strip() or default
 
 
-def webhook_key():
+def webhook_key(required=True):
     key = setting("PHONEBOX_WEBHOOK_KEY")
     if key:
         return key
@@ -52,9 +53,26 @@ def webhook_key():
         key = path.read_text(encoding="utf-8").strip()
     except OSError:
         key = ""
-    if not key:
+    if not key and required:
         raise BridgeError(f"https needs the webhook key: set PHONEBOX_WEBHOOK_KEY or put it in {path}")
     return key
+
+
+def local_headers():
+    """The agent on this computer takes the webhook key too; without one, its own local key (next to its config file)."""
+    key = webhook_key(required=False)
+    if key:
+        return {"Authorization": "Bearer " + key}
+    if sys.platform == "win32":
+        folder = Path(os.environ.get("APPDATA", "")) / "PhoneBox"
+    elif sys.platform == "darwin":
+        folder = Path.home() / "Library" / "Application Support" / "PhoneBox"
+    else:
+        folder = Path(setting("XDG_CONFIG_HOME", str(Path.home() / ".config"))) / "PhoneBox"
+    try:
+        return {"X-PhoneBox-Local": (folder / "local-key").read_text(encoding="utf-8").strip()}
+    except OSError:
+        raise BridgeError("the agent needs a key: set PHONEBOX_WEBHOOK_KEY (Settings › Webhooks › Copy key)")
 
 
 def target():
@@ -64,22 +82,22 @@ def target():
         raise BridgeError("PHONEBOX_URL must look like http://127.0.0.1:8765 or https://<windows-host>:8766")
     port = url.port or (443 if url.scheme == "https" else 80)
     if url.scheme == "http":
-        # Plain HTTP only reaches the agent on this machine, which needs no key; the key never travels unencrypted.
+        # Plain HTTP only reaches the agent on this machine (over loopback): nothing travels on a network.
         try:
             loopback = host == "localhost" or ipaddress.ip_address(host).is_loopback
         except ValueError:
             loopback = False
         if not loopback:
             raise BridgeError("other machines are reached over https (port 8766); http is for 127.0.0.1 only")
-        return host, port, None, None
+        return host, port, None, local_headers()
     pin = re.sub(r"[\s:]", "", setting("PHONEBOX_CERT_SHA256")).lower()
     if not re.fullmatch(r"[0-9a-f]{64}", pin):
         raise BridgeError("https needs PHONEBOX_CERT_SHA256: the fingerprint from http://127.0.0.1:8765/api/lan on the PC")
-    return host, port, pin, webhook_key()
+    return host, port, pin, {"Authorization": "Bearer " + webhook_key()}
 
 
 def post(dest, path, body):
-    host, port, pin, key = dest
+    host, port, pin, auth = dest
     headers = {"Content-Type": "application/json"}
     # http.client rather than urllib: no proxy from the environment and no redirects, so the key goes to this host only.
     if pin:
@@ -95,9 +113,9 @@ def post(dest, path, body):
         if not hmac.compare_digest(hashlib.sha256(der).hexdigest(), pin):
             conn.close()
             raise BridgeError(f"the certificate of {host}:{port} does not match PHONEBOX_CERT_SHA256; nothing was sent")
-        headers["Authorization"] = "Bearer " + key
     else:
         conn = http.client.HTTPConnection(host, port, timeout=TIMEOUT)
+    headers.update(auth)
     try:
         conn.request("POST", path, body=json.dumps(body).encode("utf-8"), headers=headers)
         resp = conn.getresponse()

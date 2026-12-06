@@ -6,13 +6,16 @@ namespace PhoneBox.Agent;
 /// Linux / macOS: no tray icon (the agent usually runs as a systemd user service or a launchd agent). The settings live
 /// in the browser at http://127.0.0.1:8765; this just says so in the log.
 /// </summary>
-public sealed class Tray(ILogger<Tray> log, AgentEndpoint endpoint) : IHostedService
+public sealed class Tray(ILogger<Tray> log, AgentEndpoint endpoint, LocalAuth auth) : IHostedService
 {
     public Task StartAsync(CancellationToken ct)
     {
         // inside PhoneBox.app the menu bar icon opens them (MacMenuBar); elsewhere there is nothing on screen to click
         if (UpdateService.RunningInBundle) log.LogInformation("settings: {Url}  (also from the phone icon in the menu bar)", endpoint.SettingsUrl);
         else log.LogInformation("settings: {Url}  (no tray icon on this system; run PhoneBoxAgent again to open the settings)", endpoint.SettingsUrl);
+        // Started in a terminal: a link that signs the browser in, on the terminal only. The log file and a service's
+        // journal never get it (a login code works for anyone who reads it within ten minutes).
+        if (!Console.IsOutputRedirected) Console.WriteLine($"settings, signed in (valid for 10 minutes, once): {auth.LoginUrl()}");
         return Task.CompletedTask;
     }
 
@@ -49,9 +52,12 @@ public static class MenuBarHost
         var host = app.RunAsync();
         try
         {
+            // each opening makes a fresh login link, through an owner-only page: it signs the browser in (see LocalAuth)
+            var auth = app.Services.GetRequiredService<LocalAuth>();
+            void OpenSettings() => auth.OpenSettings(MacMenuBar.OpenUrl);
             MacMenuBar.Run(MacMenuBar.Entries(app.Services.GetRequiredService<AdbReverse>(), app.Services.GetRequiredService<UpdateService>(),
-                app.Lifetime, endpoint.SettingsUrl, configDir), () => host.IsCompleted, app.Lifetime.ApplicationStopping, app.Lifetime.StopApplication,
-                () => MacMenuBar.OpenUrl(endpoint.SettingsUrl), app.Logger);
+                app.Lifetime, OpenSettings, configDir), () => host.IsCompleted, app.Lifetime.ApplicationStopping, app.Lifetime.StopApplication,
+                OpenSettings, app.Logger);
         }
         catch (Exception ex) { app.Logger.LogWarning(ex, "menu bar icon failed"); }
         host.GetAwaiter().GetResult();

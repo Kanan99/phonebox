@@ -140,7 +140,10 @@ when possible, falling back to the top-left corner when no spot fits.
 
 To check a development agent beside an installed one, run it with an isolated settings file and port, for example
 `PhoneBoxAgent.exe --config "D:\test folder\config.json" --port 18765`. Settings and browser checks use
-`http://127.0.0.1:18765/`; restarts preserve these arguments. The ordinary port remains 8765. Set `deviceSerial`
+`http://127.0.0.1:18765/`; restarts preserve these arguments. Such an instance has its own local key in the config
+file's folder (`local-key`, and `local-auth.header` for `curl -H @…`); open its settings signed in with
+`PhoneBoxAgent.exe --config "D:\test folder\config.json" --port 18765 --open-settings`, which also prints the link on a
+terminal. The ordinary port remains 8765. Set `deviceSerial`
 explicitly in the test settings (an unmatched serial disables USB attachment) and turn off automatic updates.
 USB clients still use phone port 8765; do not assign the same phone to two agents at once.
 

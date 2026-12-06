@@ -300,12 +300,16 @@ b47da3d09583268d7bacef2d4375555313bf455af8a3ab16fd4d7ee95082826e  PhoneBoxAgent-
             devicesField.SetValue(adb, new[] { "SER1" });
             await svc.CheckAsync();
 
-            var gate = new RequestGate(8765, [], new UsbLink(8767, "unused"), null, cfg, _ => false, NullLogger.Instance);
+            var auth = LocalAuth.Load(dir, 8765);
+            var gate = new RequestGate(8765, [], new UsbLink(8767, "unused"), null, cfg, _ => false, NullLogger.Instance, auth);
             var ios = new DefaultHttpContext();
             ios.Request.Host = new HostString("localhost");
+            ios.Request.Headers[LocalAuth.Header] = LocalAuth.ReadKey(auth.KeyFile);
             ios.Request.Headers["X-PhoneBox-App"] = "0.1.0";
             ios.Request.Headers["X-PhoneBox-Model"] = "iOS 27.2 iPhone";
-            await gate.InvokeAsync(ios, () => Task.CompletedTask);
+            var passed = 0;
+            await gate.InvokeAsync(ios, () => { passed++; return Task.CompletedTask; });
+            Assert.Equal(1, passed); // through the gate, so the version headers were read
             Assert.Equal("0.0.1", UpdateService.AppVersion);
             Assert.True(svc.Status().AppUpdate);
             var iosStatus = svc.Status(includeAndroid: !RequestGate.IsIosApp(ios.Request.Headers));
@@ -314,7 +318,8 @@ b47da3d09583268d7bacef2d4375555313bf455af8a3ab16fd4d7ee95082826e  PhoneBoxAgent-
 
             ios.Request.Headers.Remove("X-PhoneBox-Model");
             ios.Request.Headers["X-PhoneBox-Platform"] = "ios";
-            await gate.InvokeAsync(ios, () => Task.CompletedTask);
+            await gate.InvokeAsync(ios, () => { passed++; return Task.CompletedTask; });
+            Assert.Equal(2, passed);
             Assert.Equal("0.0.1", UpdateService.AppVersion);
 
             await svc.ApplyAsync();

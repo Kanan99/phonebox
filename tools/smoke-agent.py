@@ -12,7 +12,11 @@ with tempfile.TemporaryDirectory(prefix='phonebox-smoke-') as work:
  # and let the temporary file's delete-on-close semantics handle it without masking configuration cleanup errors.
  with tempfile.TemporaryFile(mode='w+b') as log:
   proc=subprocess.Popen([str(exe),'--config',str(config),'--port',str(args.port)],stdout=log,stderr=log,creationflags=subprocess.CREATE_NO_WINDOW if os.name=='nt' else 0)
-  def get(path):return json.load(urllib.request.urlopen(base+path,timeout=3))
+  # the local port needs the instance's key (made at start next to its config file); read it again until it is there
+  def key():
+   try:return {'X-PhoneBox-Local':(pathlib.Path(work)/'local-key').read_text().strip()}
+   except OSError:return {}
+  def get(path):return json.load(urllib.request.urlopen(urllib.request.Request(base+path,headers=key()),timeout=3))
   try:
    deadline=time.monotonic()+40
    while True:
@@ -25,6 +29,11 @@ with tempfile.TemporaryDirectory(prefix='phonebox-smoke-') as work:
     assert time.monotonic()<deadline,'API readiness deadline exceeded'
     time.sleep(.3)
    assert get('/api/info')['version']==args.version,'Artifact version differs'
+   # without the key: nothing but the page's own files and a bare "the agent is up"
+   assert json.load(urllib.request.urlopen(base+'/api/info',timeout=3))=={'version':args.version,'os':get('/api/info')['os']},'/api/info said more without the key'
+   try:urllib.request.urlopen(base+'/api/settings',timeout=3)
+   except urllib.error.HTTPError as error:assert error.code==401 and json.load(error)['error']=='local-key'
+   else:raise AssertionError('Settings were served without the local key')
    catalog=get('/api/catalog');assert {'stack','codexbar'}<={w['type'] for w in catalog['widgets']}
    assert b'W.stack' in urllib.request.urlopen(base+'/panel/widgets/stack.js',timeout=3).read(),'Stack module missing from artifact'
    try:urllib.request.urlopen(urllib.request.Request(base+'/api/settings',headers={'Origin':'https://foreign.example'}),timeout=3)
@@ -50,7 +59,7 @@ with tempfile.TemporaryDirectory(prefix='phonebox-smoke-') as work:
    assert usb_status('/api/settings',headers={'Origin':'https://foreign.example'})==403,'USB port accepted a browser origin'
    # Secrets in the settings: the MQTT password is write-only for every caller (the page gets passwordSet), and a plain
    # local request does not get Steam's key either. MQTT is off here, so the agent never connects anywhere.
-   settings=urllib.request.urlopen(base+'/api/settings',timeout=3).read()
+   settings=urllib.request.urlopen(urllib.request.Request(base+'/api/settings',headers=key()),timeout=3).read()
    assert b'smoke-mqtt-password' not in settings and json.loads(settings)['mqtt']['passwordSet'] is True,'MQTT password in the settings'
    assert [(x['topic'],x['key']) for x in json.loads(settings)['mqtt']['subscriptions']]==[('smoke/secret-topic/+','smoke-key')],'MQTT subscriptions in the settings'
    assert b'smoke-steam-key' not in settings,'Steam key in a plain local settings request'
@@ -62,7 +71,7 @@ with tempfile.TemporaryDirectory(prefix='phonebox-smoke-') as work:
    # A filled Big button asks for the upload only, as upload=true: the real query binding must accept it, serve the
    # upload, and answer 404 (not the program icon, not 400) once the upload is removed.
    def status(path,method='GET',data=None,ctype=None):
-    req=urllib.request.Request(base+path,data=data,method=method,headers={'Content-Type':ctype} if ctype else {})
+    req=urllib.request.Request(base+path,data=data,method=method,headers={**key(),**({'Content-Type':ctype} if ctype else {})})
     try:
      with urllib.request.urlopen(req,timeout=3) as r:return r.status,r.headers.get('Content-Type','')
     except urllib.error.HTTPError as error:return error.code,''
@@ -73,7 +82,7 @@ with tempfile.TemporaryDirectory(prefix='phonebox-smoke-') as work:
    assert status(art)==(200,'image/svg+xml'),'Upload-only request did not serve the upload'
    assert status('/api/settings/shortcut-icon?id=smoke-art','DELETE')[0]==200,'Icon removal failed'
    assert status(art)[0]==404,'Upload-only request answered after the upload was removed'
-   print(json.dumps({'version':args.version,'os':get('/api/info')['os'],'cpu':state['pc']['cpu'],'ramTotalGb':state['pc']['ramTotalGb'],'processGroups':len(procs['groups']),'widgets':len(catalog['widgets']),'foreignOrigin':403,'usbWithoutKey':401}))
+   print(json.dumps({'version':args.version,'os':get('/api/info')['os'],'cpu':state['pc']['cpu'],'ramTotalGb':state['pc']['ramTotalGb'],'processGroups':len(procs['groups']),'widgets':len(catalog['widgets']),'foreignOrigin':403,'usbWithoutKey':401,'localWithoutKey':401}))
   except BaseException:
    log.seek(0);print(log.read().decode(errors='replace'))
    raise

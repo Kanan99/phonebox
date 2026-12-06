@@ -61,6 +61,18 @@ public sealed class ClaudeHookWslTests : IDisposable
     }
 
     [Fact]
+    public void TheDistrosHooksReadTheKeyThroughTheWindowsDrive()
+    {
+        var s = Setup();
+        const string header = @"C:\Users\Dev\AppData\Roaming\PhoneBox\local-auth.header";
+        Assert.Null(ClaudeHook.ConfigureAll(true, 18765, 30, null, true, s.Native, s.Wsl.List, s.State,
+            restrict: paths => { _restricted.Add(paths); return null; }, headerFile: header));
+        Assert.All(Commands(s.InDistro), c => Assert.Contains("-H '@/mnt/c/Users/Dev/AppData/Roaming/PhoneBox/local-auth.header'", c));
+        Assert.All(Commands(s.Native), c => Assert.Contains(header, c));
+        Assert.True(ClaudeHook.Installed(s.InDistro));
+    }
+
+    [Fact]
     public void WithWslWatchingOffAndNoHookThereWslIsNeverAsked()
     {
         var s = Setup();

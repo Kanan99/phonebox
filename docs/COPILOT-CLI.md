@@ -66,13 +66,17 @@ When Copilot CLI runs on Windows, give each entry a `powershell` field next to `
 
 | Where Copilot CLI runs | `PHONEBOX_URL` | Webhook key |
 |---|---|---|
-| The computer with the PhoneBox agent (Windows, macOS, Linux) | `http://127.0.0.1:8765` (the default) | Not needed |
-| WSL2 with mirrored networking | `http://127.0.0.1:8765` (the default) | Not needed |
+| The computer with the PhoneBox agent (Windows, macOS, Linux) | `http://127.0.0.1:8765` (the default) | Not needed: the script reads the agent's local key |
+| WSL2 with mirrored networking | `http://127.0.0.1:8765` (the default) | Needed (step 2 below) |
 | WSL2 with NAT networking (WSL's default) | `https://<windows-host>:8766` | Needed |
+
+On the computer with the agent, the script reads PhoneBox's own local key from the agent's settings folder (the
+`local-key` file next to `config.json`), or uses the webhook key when one is set: the agent answers
+`http://127.0.0.1:8765` only with one of the two. Inside WSL that folder is Windows', so give the script the webhook key.
 
 In WSL2, `wslinfo --networking-mode` prints `mirrored` or `nat`. Mirrored networking (Windows 11 22H2 or later: set
 `networkingMode=mirrored` under `[wsl2]` in `%USERPROFILE%\.wslconfig`, then run `wsl --shutdown`) is the simplest:
-nothing to set up.
+save the webhook key as in step 2 below, and nothing else.
 
 In NAT mode `127.0.0.1` in WSL is WSL's own loopback, not Windows, so the script goes through the agent's Wi-Fi port,
 over HTTPS and with the webhook key. That key opens only the webhook endpoints, never the phone API.
@@ -86,7 +90,8 @@ over HTTPS and with the webhook key. That key opens only the webhook endpoints, 
    (umask 077; d="${XDG_CONFIG_HOME:-$HOME/.config}/phonebox"; mkdir -p "$d"; touch "$d/webhook-key"; chmod 600 "$d/webhook-key"; cat > "$d/webhook-key")
    ```
 
-3. On Windows, open `http://127.0.0.1:8765/api/lan` and copy the `fingerprint` value. The agent's certificate is
+3. On Windows, open `http://127.0.0.1:8765/api/lan` in the browser you use for the PhoneBox settings (it is signed
+   in) and copy the `fingerprint` value. The agent's certificate is
    self-signed; the script sends the key only after checking the certificate against this fingerprint.
 4. Add to `~/.bashrc` (or the profile of the shell you start Copilot CLI from), then open a new terminal:
 
@@ -98,7 +103,7 @@ over HTTPS and with the webhook key. That key opens only the webhook endpoints, 
 | Variable | Meaning |
 |---|---|
 | `PHONEBOX_URL` | Where the agent is. `http://` is accepted for `127.0.0.1` only |
-| `PHONEBOX_WEBHOOK_KEY` | The webhook key, for `https://` only. Read from `PHONEBOX_WEBHOOK_KEY_FILE` when not set |
+| `PHONEBOX_WEBHOOK_KEY` | The webhook key. Read from `PHONEBOX_WEBHOOK_KEY_FILE` when not set; over `http://` without one, the agent's local key is used |
 | `PHONEBOX_WEBHOOK_KEY_FILE` | The file holding the key (default `$XDG_CONFIG_HOME/phonebox/webhook-key`, or `~/.config/phonebox/webhook-key` without it) |
 | `PHONEBOX_CERT_SHA256` | The agent's certificate fingerprint, required for `https://` |
 | `PHONEBOX_PUSH_KEY` | The key of the pushed value (default `copilot`), for example one per computer. Set the same key in the **Pushed value** widget's options, since the example page reads `copilot` |

@@ -21,6 +21,13 @@ if (args.Contains("--print-install-dir"))
     return;
 }
 
+// Opens the running agent's settings, signed in with this config folder's local key (setup scripts, the macOS app)
+if (args.Contains("--open-settings"))
+{
+    LocalAuth.OpenSettings(Port, LocalAuth.ConfigDirOf(args));
+    return;
+}
+
 // Single instance: a second launch opens the running instance's settings page and exits.
 // After a restart the previous instance may still be shutting down, so wait for it briefly.
 var single = new Mutex(false, endpoint.MutexName);
@@ -30,7 +37,7 @@ try { firstInstance = single.WaitOne(waitMs); }
 catch (AbandonedMutexException) { firstInstance = true; }
 if (!firstInstance)
 {
-    try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo($"http://127.0.0.1:{Port}/") { UseShellExecute = true }); } catch { }
+    LocalAuth.OpenSettings(Port, LocalAuth.ConfigDirOf(args));
     return;
 }
 
@@ -40,6 +47,9 @@ if (!args.Contains("--config")) AppPaths.EnsureConfig();
 var configPath = Path.GetFullPath(args.SkipWhile(a => a != "--config").Skip(1).FirstOrDefault() ?? AppPaths.ConfigPath);
 var configDir = Path.GetDirectoryName(configPath) ?? AppPaths.ConfigDir;
 AppPaths.RestrictConfig(configPath);
+// the local port's key, next to the config file in use (see LocalAuth); the hooks installed from here read its header file
+var localAuth = LocalAuth.Load(configDir, Port);
+LocalAuth.HookHeaderFile = localAuth.HeaderFile;
 var configStore = new ConfigStore(configPath);
 configStore.PersistGenerated(); // keep the Wi-Fi token stable across restarts
 var lanCfg = configStore.Get().Lan;
@@ -76,6 +86,7 @@ builder.Services.ConfigureHttpJsonOptions(o => o.SerializerOptions.PropertyNamin
 
 builder.Services.AddSingleton(configStore);
 builder.Services.AddSingleton(endpoint);
+builder.Services.AddSingleton(localAuth);
 builder.Services.AddSingleton(usb);
 builder.Services.AddSingleton<AudioControl>();
 builder.Services.AddSingleton<AppCatalog>();
@@ -315,7 +326,7 @@ app.MapGet("/api/latency", () => Results.Json(timings.Summary()));
 var gate = new RequestGate(Port, SameOrigins, usb, activeLanPort, configStore,
     ctx => ctx.Request.Method == "GET" && ctx.Request.Path == "/api/controls/spotify/callback"
         && app.Services.GetRequiredService<SpotifyControl>().HasPendingState(ctx.Request.Query["state"]),
-    app.Logger);
+    app.Logger, localAuth);
 app.UseWebSockets();
 app.UseRouting();
 app.Use(gate.InvokeAsync);
@@ -553,7 +564,10 @@ app.MapPost("/api/shortcuts/test", async (HttpRequest req, ConfigStore cfg, Push
     return err is null ? Results.Ok() : Results.BadRequest(new { error = err });
 });
 
-app.MapGet("/api/info", (AdbReverse adb, ConfigStore cfg, SystemMonitor monitor) => Results.Json(new
+app.MapGet("/api/info", (HttpContext ctx, AdbReverse adb, ConfigStore cfg, SystemMonitor monitor) => LocalAuth.IsGuest(ctx)
+    // without the local key: enough for a setup script to see the agent is up, nothing about this computer
+    ? Results.Json(new { version = AppPaths.Version, os = AppPaths.Os })
+    : Results.Json(new
 {
     version = AppPaths.Version,
     os = AppPaths.Os,
@@ -1119,7 +1133,8 @@ app.MapPost(CodexHook.Endpoint, async (HttpRequest req, ConfigStore cfg, Approva
     var output = await CodexHook.HandleAsync(input, cfg, approvals, sessions, req.HttpContext.RequestAborted);
     return output is null ? Results.Text("") : Results.Json(output);
 });
-app.MapGet("/api/codex/hook", () => Results.Json(new { installed = CodexHook.Installed(), path = CodexHook.HooksPath }));
+app.MapGet("/api/codex/hook", () => Results.Json(new { installed = CodexHook.Installed(), path = CodexHook.HooksPath, retrustNeeded = CodexHook.RetrustNeeded() }));
+app.MapDelete("/api/codex/hook/retrust", () => { CodexHook.SetRetrust(false); return Results.Ok(); });
 app.MapPost("/api/codex/hook", (ConfigStore cfg) => CodexHook.Configure(true, Port, cfg.Get().Claude.TimeoutSec) is { } err ? Results.BadRequest(new { error = err }) : Results.Ok());
 app.MapDelete("/api/codex/hook", (ConfigStore cfg) => CodexHook.Configure(false, Port, cfg.Get().Claude.TimeoutSec) is { } err ? Results.BadRequest(new { error = err }) : Results.Ok());
 
@@ -1425,6 +1440,9 @@ app.MapDelete("/api/settings/shortcut-icon", (string id, HttpRequest req, Config
 app.Lifetime.ApplicationStarted.Register(() =>
     app.Logger.LogInformation("PhoneBox agent {Version} ready on http://127.0.0.1:{Port}, phone USB port {UsbPort} (config: {Path})",
         AppPaths.Version, Port, usb.Port, configPath));
+// hooks installed by an earlier version send no local key: add it to them beside the start (a stopped WSL distro's later)
+app.Lifetime.ApplicationStarted.Register(() => _ = Task.Run(() =>
+    LocalAuthHooks.MigrateAsync(Port, localAuth.HeaderFile, configStore.Get, app.Logger, app.Lifetime.ApplicationStopping)));
 if (lanPortProblem is not null)
     app.Lifetime.ApplicationStarted.Register(() => app.Logger.LogWarning(
         "Wi-Fi is off: port {LanPort} could not be opened ({Problem}). Choose another port in Settings › Wi-Fi{Hint}",

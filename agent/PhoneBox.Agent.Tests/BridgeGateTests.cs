@@ -33,7 +33,10 @@ public sealed class BridgeGateTests : IAsyncLifetime
     private X509Certificate2? _cert;
     private HttpClient? _http;
     private UsbLink? _usb;
+    private LocalAuth? _auth;
+    private DateTimeOffset _now = new(2026, 6, 1, 12, 0, 0, TimeSpan.Zero);
     private int _local, _usbPort, _wifi;
+    private string LocalKey => LocalAuth.ReadKey(_auth!.KeyFile)!;
 
     public BridgeGateTests()
     {
@@ -65,6 +68,8 @@ public sealed class BridgeGateTests : IAsyncLifetime
         _http = new HttpClient(new SocketsHttpHandler
         {
             UseProxy = false,
+            UseCookies = false,
+            AllowAutoRedirect = false,
             SslOptions = { RemoteCertificateValidationCallback = (_, cert, _, _) => cert is not null && cert.GetCertHashString() == thumbprint },
         }) { Timeout = TimeSpan.FromSeconds(20) };
     }
@@ -86,13 +91,55 @@ public sealed class BridgeGateTests : IAsyncLifetime
         var app = builder.Build();
         _usb = new UsbLink(_usbPort, "pin");
         _usb.SetKey("serial1", UsbKey);
+        _auth = LocalAuth.Load(_root, _local, () => _now);
         var gate = new RequestGate(_local, [$"http://127.0.0.1:{_local}", $"http://localhost:{_local}"], _usb, _wifi, _store,
-            _ => false, NullLogger.Instance);
+            ctx => ctx.Request.Path == "/api/controls/spotify/callback" && ctx.Request.Query["state"] == "pending", NullLogger.Instance, _auth);
+        // as Program.cs does: the panel's /agent/api/… is /api/… on the local port, before routing and the gate
+        app.Use((ctx, next) =>
+        {
+            if (ctx.Connection.LocalPort == _local && ctx.Request.Path.StartsWithSegments("/agent/api", out var rest)) ctx.Request.Path = "/api" + rest;
+            return next(ctx);
+        });
+        app.UseWebSockets();
         app.UseRouting();
         app.Use(gate.InvokeAsync);
         BridgeApi.Map(app, gate);
         // an endpoint the gate alone must keep from the local port, whatever the bridge endpoints check themselves
         app.MapGet("/api/bridge/probe", () => Results.Ok());
+        // stand-ins for the local port's own endpoints: only the gate decides who reaches them
+        app.MapGet("/api/settings", () => Results.Text("secrets"));
+        app.MapGet("/", () => Results.Text("settings page"));
+        app.MapGet("/panel/{*file}", (string? file) => Results.Text("panel " + file));
+        app.MapGet("/favicon.ico", () => Results.Text("icon"));
+        app.MapGet("/api/controls/spotify/callback", () => Results.Text("spotify"));
+        app.MapGet("/api/info", (HttpContext ctx) => Results.Text(LocalAuth.IsGuest(ctx) ? "guest" : "full"));
+        app.MapPost("/api/push/{key}", (string key) => Results.Text("pushed " + key));
+        app.MapMethods("/api/wallpaper", ["GET", "POST"], () => Results.Text("picture"));
+        app.MapGet("/api/wallpaper/x", () => Results.Text("other"));
+        app.MapGet("/api/wallpaperx", () => Results.Text("other"));
+        app.MapGet("/api/apps/icon", () => Results.Text("icon"));
+        app.MapGet("/api/apps/open", () => Results.Text("opened"));
+        app.MapGet("/api/apps", () => Results.Text("apps"));
+        // stand-ins for the live stream and the trackpad's WebSocket: long-lived, until the session ends
+        app.MapGet("/api/test-stream", async (HttpContext ctx) =>
+        {
+            ctx.Response.ContentType = "text/event-stream";
+            while (!ctx.RequestAborted.IsCancellationRequested)
+            {
+                await ctx.Response.WriteAsync("data: x\n\n", ctx.RequestAborted);
+                await ctx.Response.Body.FlushAsync(ctx.RequestAborted);
+                await Task.Delay(100, ctx.RequestAborted);
+            }
+        });
+        app.Map("/api/test-socket", async (HttpContext ctx) =>
+        {
+            if (!ctx.WebSockets.IsWebSocketRequest) return;
+            using var ws = await ctx.WebSockets.AcceptWebSocketAsync();
+            using var stop = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted);
+            using var signedOut = LocalAuth.CloseOnSessionEnd(ctx, ws, stop);
+            try { while ((await ws.ReceiveAsync(new byte[16], stop.Token)).MessageType != System.Net.WebSockets.WebSocketMessageType.Close) { } }
+            catch (Exception ex) when (ex is OperationCanceledException or System.Net.WebSockets.WebSocketException) { }
+        });
         await app.StartAsync();
         return app;
     }
@@ -141,9 +188,14 @@ public sealed class BridgeGateTests : IAsyncLifetime
     {
         foreach (var key in new[] { null, UsbKey, WifiKey })
         {
-            using var get = await _http!.SendAsync(Message(HttpMethod.Get, Url("local", path), key));
+            // the local key does not open it either
+            using var getMessage = Message(HttpMethod.Get, Url("local", path), key);
+            getMessage.Headers.Add(LocalAuth.Header, LocalKey);
+            using var get = await _http!.SendAsync(getMessage);
             Assert.Equal(HttpStatusCode.Forbidden, get.StatusCode);
-            using var post = await _http.SendAsync(Message(HttpMethod.Post, Url("local", path), key, "from a local process"));
+            using var postMessage = Message(HttpMethod.Post, Url("local", path), key, "from a local process");
+            postMessage.Headers.Add(LocalAuth.Header, LocalKey);
+            using var post = await _http.SendAsync(postMessage);
             Assert.Equal(HttpStatusCode.Forbidden, post.StatusCode);
         }
         Assert.Equal(0, _pb.Writes);
@@ -152,9 +204,348 @@ public sealed class BridgeGateTests : IAsyncLifetime
     [Fact]
     public async Task ALocalProcessHearsNothingCopiedOnTheMac()
     {
-        using var res = await OpenStream("local", null);
+        using var message = Message(HttpMethod.Get, Url("local", "/api/bridge/stream"), null);
+        message.Headers.Add(LocalAuth.Header, LocalKey);
+        using var res = await _http!.SendAsync(message, HttpCompletionOption.ResponseHeadersRead);
         Assert.Equal(HttpStatusCode.Forbidden, res.StatusCode);
         Assert.NotEqual("text/event-stream", res.Content.Headers.ContentType?.MediaType);
+    }
+
+    // ---- the local key ----
+
+    private async Task<(HttpStatusCode Status, string Body, HttpResponseMessage Response)> Local(HttpMethod method, string path,
+        Action<HttpRequestMessage>? with = null, HttpContent? content = null)
+    {
+        using var m = new HttpRequestMessage(method, Url("local", path)) { Content = content };
+        with?.Invoke(m);
+        var res = await _http!.SendAsync(m);
+        return (res.StatusCode, await res.Content.ReadAsStringAsync(), res);
+    }
+
+    private static Action<HttpRequestMessage> WithHeader(string name, string value) => m => m.Headers.TryAddWithoutValidation(name, value);
+
+    // a client that keeps no cookies and follows no redirects, so each test sees exactly what the agent answered
+    private string? CookieFrom(HttpResponseMessage res) =>
+        res.Headers.TryGetValues("Set-Cookie", out var cookies) ? cookies.FirstOrDefault(c => c.StartsWith(_auth!.ImageCookieName + "=", StringComparison.Ordinal)) : null;
+
+    private static StringContent KeyBody(string key) => new("{\"key\":\"" + key + "\"}", Encoding.UTF8, "application/json");
+
+    // signs in with the key as the settings page does: the session token comes in the answer's body
+    private async Task<(string Session, string ImageCookie)> SignIn()
+    {
+        var (status, body, res) = await Local(HttpMethod.Post, LocalAuth.LoginPath, content: KeyBody(LocalKey));
+        Assert.Equal(HttpStatusCode.OK, status);
+        using var doc = System.Text.Json.JsonDocument.Parse(body);
+        return (doc.RootElement.GetProperty("session").GetString()!, CookieFrom(res)!.Split(';')[0]);
+    }
+
+    private static Action<HttpRequestMessage> WithSession(string token) => WithHeader(LocalAuth.SessionHeader, token);
+
+    [Fact]
+    public async Task WithoutTheLocalKeyTheSettingsAreRefused()
+    {
+        var (status, body, res) = await Local(HttpMethod.Get, "/api/settings");
+        Assert.Equal(HttpStatusCode.Unauthorized, status);
+        using var doc = System.Text.Json.JsonDocument.Parse(body);
+        Assert.Equal("local-key", doc.RootElement.GetProperty("error").GetString());
+        // the path is not secret, and the settings page shows it so the key can be pasted
+        Assert.Equal(_auth!.KeyFile, doc.RootElement.GetProperty("keyFile").GetString());
+        Assert.DoesNotContain(LocalKey, body);
+        res.Dispose();
+    }
+
+    [Theory]
+    [InlineData("wrong")]
+    [InlineData("")]
+    [InlineData(UsbKey)]
+    [InlineData(WebhookKey)]
+    public async Task AWrongLocalKeyIsRefused(string key)
+    {
+        Assert.Equal(HttpStatusCode.Unauthorized, (await Local(HttpMethod.Get, "/api/settings", WithHeader(LocalAuth.Header, key))).Status);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await Local(HttpMethod.Get, "/api/settings", WithSession(key))).Status);
+        // a phone's key or the webhook key is not the local key
+        Assert.Equal(HttpStatusCode.Unauthorized, (await Local(HttpMethod.Get, "/api/settings", WithHeader("Authorization", "Bearer " + key))).Status);
+    }
+
+    [Fact]
+    public async Task TheLocalKeyOpensTheSettings()
+    {
+        var (status, body, _) = await Local(HttpMethod.Get, "/api/settings", WithHeader(LocalAuth.Header, LocalKey));
+        Assert.Equal(HttpStatusCode.OK, status);
+        Assert.Equal("secrets", body);
+    }
+
+    [Fact]
+    public async Task TheSessionTokenOpensTheSettingsButNoCookieDoes()
+    {
+        var (session, image) = await SignIn();
+        Assert.DoesNotContain(LocalKey, session);
+        var (status, body, _) = await Local(HttpMethod.Get, "/api/settings", WithSession(session));
+        Assert.Equal(HttpStatusCode.OK, status);
+        Assert.Equal("secrets", body);
+        // a cookie goes to every port on 127.0.0.1, so no cookie opens the API: not the token as a cookie, not the image one
+        Assert.Equal(HttpStatusCode.Unauthorized, (await Local(HttpMethod.Get, "/api/settings", WithHeader("Cookie", $"pb_local_{_local}={session}"))).Status);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await Local(HttpMethod.Get, "/api/settings", WithHeader("Cookie", image))).Status);
+        // nor the token in the query, except on a WebSocket (the trackpad), which cannot send a header
+        Assert.Equal(HttpStatusCode.Unauthorized, (await Local(HttpMethod.Get, "/api/settings?s=" + session)).Status);
+    }
+
+    [Fact]
+    public async Task TheImageCookieOpensOnlyThePicturesAndOnlyForGet()
+    {
+        var (session, image) = await SignIn();
+        var cookie = CookieFrom((await Local(HttpMethod.Post, LocalAuth.LoginPath, content: KeyBody(LocalKey))).Response)!;
+        Assert.Contains("httponly", cookie, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("samesite=strict", cookie, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(session, cookie);
+        var withImage = WithHeader("Cookie", image);
+        foreach (var path in new[] { "/api/wallpaper?v=3", "/agent/api/wallpaper", "/api/apps/icon?id=x", "/API/WALLPAPER" })
+            Assert.Equal(HttpStatusCode.OK, (await Local(HttpMethod.Get, path, withImage)).Status);
+        foreach (var path in new[] { "/api/wallpaper/x", "/api/wallpaperx", "/api/apps/open", "/api/settings", "/agent/api/settings", "/api/apps" })
+            Assert.Equal(HttpStatusCode.Unauthorized, (await Local(HttpMethod.Get, path, withImage)).Status);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await Local(HttpMethod.Post, "/api/wallpaper", withImage)).Status);
+        // a page that lost it asks again with its session; the same one comes back
+        var (status, _, res) = await Local(HttpMethod.Post, LocalAuth.ImageCookiePath, WithSession(session));
+        Assert.Equal(HttpStatusCode.OK, status);
+        Assert.Equal(image, CookieFrom(res)!.Split(';')[0]);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await Local(HttpMethod.Post, LocalAuth.ImageCookiePath)).Status);
+        // it ends with the sessions
+        Assert.Equal(HttpStatusCode.OK, (await Local(HttpMethod.Post, LocalAuth.LogoutAllPath, WithSession(session))).Status);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await Local(HttpMethod.Get, "/api/wallpaper", withImage)).Status);
+    }
+
+    [Theory]
+    [InlineData("/", "settings page")]
+    [InlineData("/panel/x", "panel x")]
+    [InlineData("/favicon.ico", "icon")]
+    [InlineData("/api/controls/spotify/callback?state=pending", "spotify")]
+    [InlineData("/api/info", "guest")]
+    public async Task WhatHoldsNoSecretIsOpenWithoutTheKey(string path, string expected)
+    {
+        var (status, body, _) = await Local(HttpMethod.Get, path);
+        Assert.Equal(HttpStatusCode.OK, status);
+        Assert.Equal(expected, body);
+    }
+
+    [Fact]
+    public async Task TheSpotifyReturnIsOpenOnlyWhileASignInWaits()
+    {
+        Assert.Equal(HttpStatusCode.Unauthorized, (await Local(HttpMethod.Get, "/api/controls/spotify/callback?state=other")).Status);
+    }
+
+    [Fact]
+    public async Task InfoWithTheKeyIsTheFullAnswer()
+    {
+        Assert.Equal("full", (await Local(HttpMethod.Get, "/api/info", WithHeader(LocalAuth.Header, LocalKey))).Body);
+    }
+
+    [Fact]
+    public async Task TheWebhookKeyOpensOnlyTheWebhooksOnTheLocalPort()
+    {
+        var bearer = await Local(HttpMethod.Post, "/api/push/temp", WithHeader("Authorization", "Bearer " + WebhookKey), new StringContent("21"));
+        Assert.Equal(HttpStatusCode.OK, bearer.Status);
+        Assert.Equal("pushed temp", bearer.Body);
+        Assert.Equal(HttpStatusCode.OK, (await Local(HttpMethod.Post, "/api/push/temp?token=" + WebhookKey, content: new StringContent("21"))).Status);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await Local(HttpMethod.Post, "/api/push/temp", content: new StringContent("21"))).Status);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await Local(HttpMethod.Post, "/api/push/temp?token=wrong", content: new StringContent("21"))).Status);
+        Assert.Equal(HttpStatusCode.OK, (await Local(HttpMethod.Post, "/api/push/temp", WithHeader(LocalAuth.Header, LocalKey), new StringContent("21"))).Status);
+        // not the rest of the API
+        Assert.Equal(HttpStatusCode.Unauthorized, (await Local(HttpMethod.Get, "/api/settings", WithHeader("Authorization", "Bearer " + WebhookKey))).Status);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await Local(HttpMethod.Get, "/api/settings?token=" + WebhookKey)).Status);
+    }
+
+    [Fact]
+    public async Task ALoginLinkWorksOnce()
+    {
+        var link = new Uri(_auth!.LoginUrl());
+        var (status, _, res) = await Local(HttpMethod.Get, link.PathAndQuery);
+        Assert.Equal(HttpStatusCode.Redirect, status);
+        // the page gets a one-time code in the fragment (the address stays in the history: never the token itself) and
+        // trades it for its session token
+        var location = res.Headers.Location?.OriginalString;
+        Assert.Matches("^/#c=[A-Za-z0-9_-]{43}$", location);
+        var code = "{\"code\":\"" + location!["/#c=".Length..] + "\"}";
+        var (traded, tradedBody, tradedRes) = await Local(HttpMethod.Post, LocalAuth.LoginPath, content: new StringContent(code));
+        Assert.Equal(HttpStatusCode.OK, traded);
+        Assert.NotNull(CookieFrom(tradedRes)); // the image cookie
+        using (var doc = System.Text.Json.JsonDocument.Parse(tradedBody))
+            Assert.Equal(HttpStatusCode.OK, (await Local(HttpMethod.Get, "/api/settings", WithSession(doc.RootElement.GetProperty("session").GetString()!))).Status);
+        // the code works once
+        Assert.Equal(HttpStatusCode.Unauthorized, (await Local(HttpMethod.Post, LocalAuth.LoginPath, content: new StringContent(code))).Status);
+        // used: the page is shown, without a cookie, and it offers to sign in
+        var (again, body, second) = await Local(HttpMethod.Get, link.PathAndQuery);
+        Assert.Equal(HttpStatusCode.OK, again);
+        Assert.Equal("settings page", body);
+        Assert.Null(CookieFrom(second));
+    }
+
+    [Fact]
+    public async Task ALoginLinksCodeIsGoodForThirtySeconds()
+    {
+        var (_, _, res) = await Local(HttpMethod.Get, new Uri(_auth!.LoginUrl()).PathAndQuery);
+        var code = "{\"code\":\"" + res.Headers.Location!.OriginalString["/#c=".Length..] + "\"}";
+        _now += LocalAuth.ExchangeLifetime + TimeSpan.FromSeconds(1);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await Local(HttpMethod.Post, LocalAuth.LoginPath, content: new StringContent(code))).Status);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await Local(HttpMethod.Post, LocalAuth.LoginPath, content: new StringContent("{\"code\":\"made-up\"}"))).Status);
+    }
+
+    [Fact]
+    public async Task TheAgentProvesItselfForASessionAndForTheKey()
+    {
+        var (session, _) = await SignIn();
+        var hash = System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(session));
+        var hint = Convert.ToHexStringLower(hash)[..8];
+        const string nonce = "nonce-0123456789abcdef";
+        var (status, body, _) = await Local(HttpMethod.Post, LocalAuth.HelloPath,
+            content: new StringContent("{\"nonce\":\"" + nonce + "\",\"hint\":\"" + hint + "\"}"));
+        Assert.Equal(HttpStatusCode.OK, status);
+        // what the page computes from its token: only the agent that made the session stores the hash it is keyed with
+        Assert.Contains(LocalAuth.HelloProof(hash, nonce), body);
+        Assert.DoesNotContain(session, body);
+        var (keyed, keyedBody, _) = await Local(HttpMethod.Post, LocalAuth.HelloPath, content: new StringContent("{\"nonce\":\"" + nonce + "\",\"key\":true}"));
+        Assert.Equal(HttpStatusCode.OK, keyed);
+        Assert.Contains(LocalAuth.HelloProof(Encoding.UTF8.GetBytes(LocalKey), nonce), keyedBody);
+        // the opener checks the agent the same way before it opens a sign-in link
+        Assert.True(LocalAuth.AgentProves(_local, LocalKey));
+        Assert.False(LocalAuth.AgentProves(_local, "another-key-0123456789abcdef0123456789abc", TimeSpan.Zero));
+        // a session that is gone: the page signs in again
+        Assert.Equal(HttpStatusCode.Unauthorized, (await Local(HttpMethod.Post, LocalAuth.HelloPath,
+            content: new StringContent("{\"nonce\":\"" + nonce + "\",\"hint\":\"00000000\"}"))).Status);
+        Assert.Equal(HttpStatusCode.BadRequest, (await Local(HttpMethod.Post, LocalAuth.HelloPath, content: new StringContent("{\"nonce\":\"short\",\"key\":true}"))).Status);
+    }
+
+    [Fact]
+    public async Task SigningOutEndsALiveStream()
+    {
+        var (session, _) = await SignIn();
+        using var m = new HttpRequestMessage(HttpMethod.Get, Url("local", "/api/test-stream"));
+        m.Headers.Add(LocalAuth.SessionHeader, session);
+        using var res = await _http!.SendAsync(m, HttpCompletionOption.ResponseHeadersRead);
+        Assert.Equal(HttpStatusCode.OK, res.StatusCode);
+        await using var body = await res.Content.ReadAsStreamAsync();
+        var buf = new byte[64];
+        Assert.True(await body.ReadAsync(buf) > 0); // it is sending
+        Assert.Equal(HttpStatusCode.OK, (await Local(HttpMethod.Post, LocalAuth.LogoutAllPath, WithHeader(LocalAuth.Header, LocalKey))).Status);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+        try { while (await body.ReadAsync(buf, timeout.Token) > 0) { } }
+        catch (Exception ex) when (ex is IOException or HttpRequestException) { } // cut off: as wanted
+        catch (OperationCanceledException) { Assert.Fail("the stream went on after the sign-out"); }
+    }
+
+    [Fact]
+    public async Task SigningOutClosesAWebSocketAsAPolicyViolation()
+    {
+        var (session, _) = await SignIn();
+        using var ws = new System.Net.WebSockets.ClientWebSocket();
+        await ws.ConnectAsync(new Uri($"ws://127.0.0.1:{_local}/api/test-socket?s={session}"), CancellationToken.None);
+        Assert.Equal(HttpStatusCode.OK, (await Local(HttpMethod.Post, LocalAuth.LogoutAllPath, WithHeader(LocalAuth.Header, LocalKey))).Status);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+        var result = await ws.ReceiveAsync(new byte[16], timeout.Token);
+        Assert.Equal(System.Net.WebSockets.WebSocketMessageType.Close, result.MessageType);
+        Assert.Equal(System.Net.WebSockets.WebSocketCloseStatus.PolicyViolation, ws.CloseStatus);
+        // and a socket without a session (or with an ended one) is not let in
+        using var refused = new System.Net.WebSockets.ClientWebSocket();
+        await Assert.ThrowsAnyAsync<System.Net.WebSockets.WebSocketException>(() =>
+            refused.ConnectAsync(new Uri($"ws://127.0.0.1:{_local}/api/test-socket?s={session}"), CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task ALoginLinkExpiresAfterTenMinutes()
+    {
+        var link = new Uri(_auth!.LoginUrl());
+        _now += LocalAuth.CodeLifetime + TimeSpan.FromSeconds(1);
+        var (status, body, res) = await Local(HttpMethod.Get, link.PathAndQuery);
+        Assert.Equal(HttpStatusCode.OK, status);
+        Assert.Equal("settings page", body);
+        Assert.Null(CookieFrom(res));
+        // one made now works
+        Assert.Equal(HttpStatusCode.Redirect, (await Local(HttpMethod.Get, new Uri(_auth.LoginUrl()).PathAndQuery)).Status);
+    }
+
+    [Theory]
+    [InlineData("bad")]
+    [InlineData("1780315200.AAAA")]
+    [InlineData("")]
+    public async Task ALoginLinkWithABadSignatureIsRefused(string code)
+    {
+        var (status, _, res) = await Local(HttpMethod.Get, "/?k=" + Uri.EscapeDataString(code));
+        Assert.Equal(HttpStatusCode.OK, status);
+        Assert.Null(CookieFrom(res));
+        // signed with another key
+        var other = LocalAuth.LoginUrl("another-key-0123456789abcdef0123456789abc", _local, _now);
+        var (otherStatus, _, otherRes) = await Local(HttpMethod.Get, new Uri(other).PathAndQuery);
+        Assert.Equal(HttpStatusCode.OK, otherStatus);
+        Assert.Null(CookieFrom(otherRes));
+    }
+
+    [Fact]
+    public async Task SigningInWithTheKeySetsTheCookieAndAWrongKeyDoesNot()
+    {
+        var bad = await Local(HttpMethod.Post, LocalAuth.LoginPath, content: new StringContent("{\"key\":\"wrong\"}", Encoding.UTF8, "application/json"));
+        Assert.Equal(HttpStatusCode.Unauthorized, bad.Status);
+        Assert.Null(CookieFrom(bad.Response));
+        Assert.Contains("local-key", bad.Body);
+        var good = await Local(HttpMethod.Post, LocalAuth.LoginPath, content: new StringContent("{\"key\":\" " + LocalKey + "\\n\"}", Encoding.UTF8, "application/json"));
+        Assert.Equal(HttpStatusCode.OK, good.Status);
+        Assert.NotNull(CookieFrom(good.Response));
+        Assert.Contains("\"session\":", good.Body);
+        // a body larger than a key needs is not read
+        var large = await Local(HttpMethod.Post, LocalAuth.LoginPath, content: new StringContent("{\"key\":\"" + new string('a', 2000) + "\"}", Encoding.UTF8, "application/json"));
+        Assert.Equal(HttpStatusCode.RequestEntityTooLarge, large.Status);
+    }
+
+    [Fact]
+    public async Task WrongKeysAreLimitedToTenAMinuteButTheRightOneAlwaysGetsIn()
+    {
+        StringContent Key(string k) => new("{\"key\":\"" + k + "\"}");
+        for (var i = 0; i < LocalAuth.LoginsPerMinute; i++)
+            Assert.Equal(HttpStatusCode.Unauthorized, (await Local(HttpMethod.Post, LocalAuth.LoginPath, content: Key("wrong"))).Status);
+        Assert.Equal(HttpStatusCode.TooManyRequests, (await Local(HttpMethod.Post, LocalAuth.LoginPath, content: Key("wrong"))).Status);
+        // another local process filling the limit does not keep the user out
+        var right = await Local(HttpMethod.Post, LocalAuth.LoginPath, content: Key(LocalKey));
+        Assert.Equal(HttpStatusCode.OK, right.Status);
+        Assert.Contains("\"session\":", right.Body);
+        _now += TimeSpan.FromMinutes(1);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await Local(HttpMethod.Post, LocalAuth.LoginPath, content: Key("wrong"))).Status);
+    }
+
+    [Fact]
+    public async Task SigningOutAllBrowsersEndsEverySession()
+    {
+        var (first, _) = await SignIn();
+        var (second, _) = await SignIn();
+        Assert.NotEqual(first, second); // each sign-in is a session of its own, not a value made from the key
+        Assert.Equal(HttpStatusCode.OK, (await Local(HttpMethod.Get, "/api/settings", WithSession(second))).Status);
+        // not without the key or a session
+        Assert.Equal(HttpStatusCode.Unauthorized, (await Local(HttpMethod.Post, LocalAuth.LogoutAllPath)).Status);
+        var (status, _, res) = await Local(HttpMethod.Post, LocalAuth.LogoutAllPath, WithSession(first));
+        Assert.Equal(HttpStatusCode.OK, status);
+        Assert.Contains("max-age=0", CookieFrom(res), StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await Local(HttpMethod.Get, "/api/settings", WithSession(first))).Status);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await Local(HttpMethod.Get, "/api/settings", WithSession(second))).Status);
+        // the key itself still works
+        Assert.Equal(HttpStatusCode.OK, (await Local(HttpMethod.Get, "/api/settings", WithHeader(LocalAuth.Header, LocalKey))).Status);
+    }
+
+    [Fact]
+    public async Task WithoutTheKeyARequestCannotPassItselfOffAsThePhone()
+    {
+        var device = "nokey" + Guid.NewGuid().ToString("N")[..20];
+        void AsPhone(HttpRequestMessage m) { m.Headers.Add("X-PhoneBox-Device", device); m.Headers.Add("X-PhoneBox-Model", "Pixel"); }
+        // open paths and a webhook with its own key are let in, but do not count as the phone
+        Assert.Equal(HttpStatusCode.OK, (await Local(HttpMethod.Get, "/favicon.ico", AsPhone)).Status);
+        Assert.Equal(HttpStatusCode.OK, (await Local(HttpMethod.Post, "/api/push/t?token=" + WebhookKey, AsPhone, new StringContent("1"))).Status);
+        Assert.DoesNotContain(PhoneRegistry.All(), p => p.Id == device);
+        Assert.Equal(HttpStatusCode.OK, (await Local(HttpMethod.Get, "/favicon.ico", m => { AsPhone(m); m.Headers.Add(LocalAuth.Header, LocalKey); })).Status);
+        Assert.Contains(PhoneRegistry.All(), p => p.Id == device);
+    }
+
+    [Fact]
+    public async Task ARefusedHookGetsAnEmptyBody()
+    {
+        var (status, body, _) = await Local(HttpMethod.Post, "/api/hooks/cursor/permission", content: new StringContent("{}"));
+        Assert.Equal(HttpStatusCode.Unauthorized, status);
+        Assert.Equal("", body); // a hook prints what it gets: nothing, so it falls back as with the agent closed
     }
 
     // ---- the phone's ports ----

@@ -196,11 +196,13 @@ jobs:
         run: |
           chmod +x out/PhoneBoxAgent
           out/PhoneBoxAgent > agent.log 2>&1 &
-          for i in $(seq 1 30); do curl -sf http://127.0.0.1:8765/api/state > state.json && break; sleep 1; done
+          # the local port needs the key the agent makes next to its config file at start
+          if [ "$(uname)" = Darwin ]; then key="$HOME/Library/Application Support/PhoneBox/local-auth.header"; else key="${XDG_CONFIG_HOME:-$HOME/.config}/PhoneBox/local-auth.header"; fi
+          for i in $(seq 1 30); do curl -sf -H "@$key" http://127.0.0.1:8765/api/state > state.json && break; sleep 1; done
           sleep 4
-          curl -sf http://127.0.0.1:8765/api/state > state.json
-          curl -sf "http://127.0.0.1:8765/api/procs?top=3" > /dev/null; sleep 4
-          curl -sf "http://127.0.0.1:8765/api/procs?top=3" > procs.json
+          curl -sf -H "@$key" http://127.0.0.1:8765/api/state > state.json
+          curl -sf -H "@$key" "http://127.0.0.1:8765/api/procs?top=3" > /dev/null; sleep 4
+          curl -sf -H "@$key" "http://127.0.0.1:8765/api/procs?top=3" > procs.json
           cat agent.log
           head -c 700 state.json; echo
           head -c 500 procs.json; echo

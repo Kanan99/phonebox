@@ -84,15 +84,16 @@ public static class PiHook
         string? error = null;
         foreach (var t in targets.Where(t => t.Exists))
         {
-            var e = Configure(install, port, timeoutSec, t.Path, t.Label);
+            var e = Configure(install, port, timeoutSec, t.Path, t.Label, LocalAuth.HookHeaderFile);
             if (e is not null) error ??= e;
         }
         return error;
     }
 
     /// <summary>Writes (or deletes) the extension file at <paramref name="path"/>: <paramref name="source"/> is the label
-    /// the phone card carries, so Pi's and Gentle Shell's prompts stay apart.</summary>
-    internal static string? Configure(bool install, int port, int timeoutSec, string path, string source)
+    /// the phone card carries, so Pi's and Gentle Shell's prompts stay apart. <paramref name="headerFile"/> is the local
+    /// key's header file the extension reads (see <see cref="LocalAuth"/>).</summary>
+    internal static string? Configure(bool install, int port, int timeoutSec, string path, string source, string? headerFile = null)
     {
         try
         {
@@ -111,7 +112,7 @@ public static class PiHook
             var temp = Path.Combine(Path.GetDirectoryName(path)!, "." + Path.GetFileName(path) + ".tmp");
             try
             {
-                AppPaths.WriteAllTextPrivate(temp, ExtensionText(port, timeoutSec, source));
+                AppPaths.WriteAllTextPrivate(temp, ExtensionText(port, timeoutSec, source, headerFile));
                 File.Move(temp, path, overwrite: true);
             }
             finally { if (File.Exists(temp)) File.Delete(temp); }
@@ -124,7 +125,7 @@ public static class PiHook
     /// The Pi extension, written with the port and the seconds to answer it was installed with (the settings page says
     /// so). Its tool list is here rather than in the agent: a tool call that is not dangerous never makes a request.
     /// </summary>
-    internal static string ExtensionText(int port, int timeoutSec, string source) => $$"""
+    internal static string ExtensionText(int port, int timeoutSec, string source, string? headerFile = null) => $$"""
 {{Marker}}
 // PhoneBox: ask on the phone before {{source}} runs a tool that changes something on this computer.
 // Installed from PhoneBox's settings page; "Remove hook" there deletes this file.
@@ -133,23 +134,32 @@ public static class PiHook
 const PHONEBOX_ENDPOINT = "http://127.0.0.1:{{port}}{{Endpoint}}";
 const PHONEBOX_SOURCE = "{{source}}";
 const PHONEBOX_TIMEOUT_MS = {{Math.Clamp(timeoutSec, 10, 3600) + 5}} * 1000;
+// PhoneBox's local key, as a header line, read for each request: a new key needs no new install
+{{HeaderFileLine(headerFile)}}
 // Pi's own tool names, mapped to the names the phone card shows. Reading is left alone.
 const PHONEBOX_TOOLS: Record<string, string> = { bash: "Bash", write: "Write", edit: "Edit" };
 // only the names above are dangerous: a name that merely exists on every object (toString, constructor) is not
 // node:http rather than fetch: fetch goes through HTTP_PROXY when the runtime honours it, and a proxy must never see
 // the command, the path or the file content this request carries. A loopback connection is made directly.
 import http from "node:http";
+import { readFileSync } from "node:fs";
 
 function askPhoneBox(body: string, signal: AbortSignal): Promise<any> {
   return new Promise((resolve, reject) => {
     // host, port and path spelled out with a private Agent: no proxy is consulted, whatever the environment says
     const target = new URL(PHONEBOX_ENDPOINT);
+    const headers: Record<string, string | number> = { "content-type": "application/json", "content-length": Buffer.byteLength(body) };
+    // a file that cannot be read rejects here, and the tool call goes on as with PhoneBox closed
+    if (PHONEBOX_LOCAL_AUTH) {
+      const line = readFileSync(PHONEBOX_LOCAL_AUTH, "utf8");
+      headers["{{LocalAuth.Header.ToLowerInvariant()}}"] = line.slice(line.indexOf(":") + 1).trim();
+    }
     const req = http.request({
       host: target.hostname,
       port: target.port,
       path: target.pathname,
       method: "POST",
-      headers: { "content-type": "application/json", "content-length": Buffer.byteLength(body) },
+      headers,
       agent: new http.Agent(),
       signal,
     }, (res) => {
@@ -191,6 +201,10 @@ export default function (pi: any) {
   });
 }
 """;
+
+    /// <summary>The extension's line naming the local key's header file (null: none, and it sends no key).</summary>
+    internal static string HeaderFileLine(string? headerFile) =>
+        $"const PHONEBOX_LOCAL_AUTH: string | null = {(headerFile is null ? "null" : JsonSerializer.Serialize(headerFile))};";
 
     /// <summary>
     /// One Pi tool call the extension sent. The phone shows it under Pi's or Gentle Shell's own label, and only a Deny

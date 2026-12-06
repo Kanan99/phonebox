@@ -29,6 +29,72 @@ import './widgets/worktracks.js';
 // (adb reverse) or Wi-Fi to the computer.
 
 export const API = '/agent/api';
+// A panel in a desktop browser on the computer's own port (a monitor, the settings page's preview) uses the session the
+// settings page signed this browser in with: a token in this origin's storage (never a cookie, which every port on
+// 127.0.0.1 would get), sent with every same-origin API call. Before each one the agent proves it is this PhoneBox
+// (/api/local/hello, as on the settings page; calls made at the same moment share one), so another program that took
+// the port while PhoneBox was down never gets it. The phone's WebView has none and sends nothing extra.
+const LOCAL_SESSION = 'phonebox.localSession', LOCAL_TOKEN = /^[A-Za-z0-9_-]{43}$/;
+/** The browser's stored session token for the agent, or null (always null on the phone). */
+export const localSession = () => {
+  try {
+    const v = localStorage.getItem(LOCAL_SESSION);
+    if (v && !LOCAL_TOKEN.test(v)) { localStorage.removeItem(LOCAL_SESSION); return null; }
+    return v;
+  } catch (_) { return null; }
+};
+let localProving = null;
+/**
+ * The session token once the agent proved itself for this request (null without one, or once it has ended); throws if
+ * it cannot. A completed proof is never reused: only requests made while one is in flight share it.
+ */
+export async function provenSession() {
+  const token = localSession();
+  if (!token) return null;
+  localProving ??= (async () => {
+    const enc = (text) => new TextEncoder().encode(text);
+    const b64 = (bytes) => btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', enc(token)));
+    const nonce = b64(crypto.getRandomValues(new Uint8Array(24)));
+    const hint = Array.from(hash.slice(0, 4), (x) => x.toString(16).padStart(2, '0')).join('');
+    const r = await plainFetch('/api/local/hello', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ nonce, hint }) });
+    if (r.status === 401) return 'ended';
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const proof = (await r.json().catch(() => null))?.proof;
+    const key = await crypto.subtle.importKey('raw', hash, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+    return proof === b64(new Uint8Array(await crypto.subtle.sign('HMAC', key, enc('phonebox-hello:' + nonce)))) ? 'ok' : 'other';
+  })().finally(() => { localProving = null; });
+  const result = await localProving;
+  if (result === 'ended') { try { localStorage.removeItem(LOCAL_SESSION); } catch (_) {} return null; }
+  if (result === 'other') { notPhoneBox(); throw new Error('not PhoneBox'); }
+  return token;
+}
+const plainFetch = window.fetch.bind(window);
+{
+  const isApi = (input) => {
+    const url = new URL(input instanceof Request ? input.url : String(input), location.href);
+    return url.origin === location.origin && /^\/(agent\/)?api(\/|$)/.test(url.pathname) && !url.pathname.startsWith('/api/local/hello');
+  };
+  window.fetch = async (input, init) => {
+    if (!localSession() || !isApi(input)) return plainFetch(input, init);
+    const token = await provenSession();
+    let headers = init?.headers ?? (input instanceof Request ? input.headers : undefined);
+    if (token) { headers = new Headers(headers); headers.set('X-PhoneBox-Local-Session', token); }
+    return plainFetch(input, { ...init, headers });
+  };
+  // pictures (<img src>, CSS url()) cannot send a header: a cookie that opens only those, made from the session
+  if (localSession()) window.fetch(API + '/local/img-cookie', { method: 'POST' }).catch(() => {});
+}
+// something else answers on the port: nothing was sent to it, and the page says so (once)
+function notPhoneBox() {
+  if (document.getElementById('pb-not-phonebox')) return;
+  const note = document.createElement('div');
+  note.id = 'pb-not-phonebox';
+  note.setAttribute('role', 'alert');
+  note.style.cssText = 'position:fixed;left:12px;right:12px;bottom:12px;z-index:9999;padding:10px 14px;border-radius:10px;background:#7f1d1d;color:#fff;font:14px/1.4 system-ui,sans-serif';
+  note.textContent = 'Another program answers on this port, not PhoneBox, so nothing was sent to it. Quit it, start PhoneBox again, then reload this page.';
+  document.body.append(note);
+}
 // The phone's native proxy only forwards requests that carry this header (or image GETs), so script in a sandboxed
 // Custom HTML widget cannot reach the agent: adding the header to a cross-origin request needs a CORS preflight,
 // which the proxy refuses. See MainActivity.fromPanel.
@@ -168,6 +234,27 @@ export async function safeFetch(url, opts = {}) {
   }
 }
 
+// The panel in a desktop browser on the computer's own port (a monitor, the settings page's preview) is answered only
+// once that browser is signed in with PhoneBox's local key: a 401 "local-key" says so here, instead of the offline hint
+// about the USB cable, which points at the wrong cause. Shown once; signing in on the settings page fixes it.
+let signInShown = false;
+function needsSignIn(r) {
+  if (signInShown || r.status !== 401) return;
+  r.clone().json().then((body) => {
+    if (body?.error !== 'local-key' || signInShown) return;
+    signInShown = true;
+    const note = document.createElement('div');
+    note.setAttribute('role', 'alert');
+    note.style.cssText = 'position:fixed;left:12px;right:12px;bottom:12px;z-index:9999;padding:10px 14px;border-radius:10px;background:#7f1d1d;color:#fff;font:14px/1.4 system-ui,sans-serif';
+    const link = document.createElement('a');
+    link.href = '/';
+    link.style.color = 'inherit';
+    link.textContent = `${location.origin}/`;
+    note.append('Sign in at ', link, ` in this browser (PhoneBox's local key is in ${body.keyFile || 'the local-key file'}), then reload this page.`);
+    document.body.append(note);
+  }).catch(() => {});
+}
+
 export async function api(path, method = 'GET', timeout = 2500) {
   const ctl = new AbortController();
   const t = setTimeout(() => ctl.abort(), timeout);
@@ -179,6 +266,7 @@ export async function api(path, method = 'GET', timeout = 2500) {
     const work = (async () => {
       // the app's bridge waits as long as this call does (X-PhoneBox-Timeout), not its own 4 s (#720)
       const r = await fetch(API + path, { method, signal: ctl.signal, cache: 'no-store', headers: { ...PANEL_HEADERS, 'X-PhoneBox-Timeout': String(timeout) } });
+      needsSignIn(r);
       if (!r.ok) throw Object.assign(new Error('HTTP ' + r.status), { status: r.status });
       const ct = r.headers.get('content-type') || '';
       // Awaited on purpose: the timer is cleared in finally, so returning the promise unawaited let a response that

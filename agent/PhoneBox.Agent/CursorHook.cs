@@ -114,8 +114,10 @@ public static class CursorHook
     /// it. Hence the progress stream (which Windows PowerShell writes out as CLIXML when its output is redirected) is
     /// turned off, a failure prints nothing, and the exit code is always 0.
     /// </para>
+    /// With <paramref name="headerFile"/> both send the local key, read from that file when the hook runs (see
+    /// <see cref="LocalAuth"/>); a file that cannot be read fails like an agent that cannot be reached.
     /// </summary>
-    internal static string HookCommand(int port, bool windows) => windows
+    internal static string HookCommand(int port, bool windows, string? headerFile = null) => windows
         // The request: Cursor's reference says "On Windows, the desktop app runs hook commands through PowerShell and
         // pipes the JSON into the command", and "a PowerShell script reads it from `$input`" while "other programs read
         // it from stdin". So the process's stdin is read first, as UTF-8 (Cursor sends UTF-8 JSON; PowerShell decodes
@@ -128,11 +130,16 @@ public static class CursorHook
           "if (-not $b.Trim()) { $e = Get-Variable -Name input -ValueOnly -ErrorAction SilentlyContinue; " +
           "if ($e) { $b = @(foreach ($l in $e) { $l }) -join ' ' } }; " +
           "$r = Invoke-WebRequest -UseBasicParsing -Method Post " +
-          $"-Uri 'http://127.0.0.1:{port}{Endpoint}' -ContentType 'application/json; charset=utf-8' " +
+          $"-Uri 'http://127.0.0.1:{port}{Endpoint}' " + (headerFile is null ? "" : LocalAuthHooks.PowerShellArg(headerFile) + " ") +
+          "-ContentType 'application/json; charset=utf-8' " +
           "-Body ([Text.Encoding]::UTF8.GetBytes($b)) -TimeoutSec 3600; [Console]::Out.Write($r.Content) } catch { }; exit 0"
         // `|| true`: with the agent unreachable (WSL without mirrored networking) curl exits 7; Cursor would let the
         // command run anyway, but log the hook as failed every time
-        : $"curl -s --noproxy 127.0.0.1 --max-time 3600 -X POST http://127.0.0.1:{port}{Endpoint} -H \"Content-Type: application/json\" --data-binary \"@-\" || true";
+        // -f: a refusal (401) prints nothing; any text would be read as an answer, and Cursor blocks the command on one it
+        // cannot read
+        : $"curl -s -f --noproxy 127.0.0.1 --max-time 3600 -X POST http://127.0.0.1:{port}{Endpoint}"
+          + (headerFile is null ? "" : " " + LocalAuthHooks.CurlArg(headerFile, windows: false))
+          + " -H \"Content-Type: application/json\" --data-binary \"@-\" || true";
 
     /// <summary>
     /// Where the hook is, for the settings page: the Windows (or native) profile, and the running distros' files that
@@ -171,13 +178,17 @@ public static class CursorHook
     /// Returns the first error, or null.
     /// </summary>
     public static string? ConfigureAll(bool install, int port, int timeoutSec, bool wsl) =>
-        ConfigureAll(install, port, timeoutSec, wsl, (HooksPath, OperatingSystem.IsWindows()), () => WslHomes.Running(), WslInstallsPath);
+        ConfigureAll(install, port, timeoutSec, wsl, (HooksPath, OperatingSystem.IsWindows()), () => WslHomes.Running(), WslInstallsPath,
+            headerFile: LocalAuth.HookHeaderFile);
 
+    /// <param name="headerFile">The local key's header file the hook reads; inside a distro as WSL sees it (/mnt/c/…).</param>
     internal static string? ConfigureAll(bool install, int port, int timeoutSec, bool wsl, (string Path, bool Windows) native,
-        Func<IReadOnlyList<WslHomes.Entry>> running, string installsPath, Func<IReadOnlyList<string>, string?>? restrict = null) =>
+        Func<IReadOnlyList<WslHomes.Entry>> running, string installsPath, Func<IReadOnlyList<string>, string?>? restrict = null,
+        string? headerFile = null) =>
         WslHookInstalls.ConfigureAll(install, wsl, running, installsPath, ".cursor", "hooks.json",
-            native: () => ConfigureAll(install, port, timeoutSec, [native]),
-            inDistro: (path, home, wrote) => Configure(install, port, timeoutSec, path, windows: false, reachable: home, wrote: wrote),
+            native: () => ConfigureAll(install, port, timeoutSec, [native], headerFile),
+            inDistro: (path, home, wrote) => Configure(install, port, timeoutSec, path, windows: false, reachable: home, wrote: wrote,
+                headerFile: LocalAuthHooks.WslPath(headerFile)),
             restrict: restrict);
 
     /// <summary>The distros' hooks.json files the hook was installed to, as remembered (see <see cref="WslHookInstalls.Remembered"/>).</summary>
@@ -185,12 +196,13 @@ public static class CursorHook
 
     /// <summary>Every target is tried, also after one failed: one unreadable hooks.json must not leave the others
     /// installed when removing, or not installed when installing.</summary>
-    internal static string? ConfigureAll(bool install, int port, int timeoutSec, IReadOnlyList<(string Path, bool Windows)> targets)
+    internal static string? ConfigureAll(bool install, int port, int timeoutSec, IReadOnlyList<(string Path, bool Windows)> targets,
+        string? headerFile = null)
     {
         string? error = null;
         foreach (var (path, windows) in targets)
         {
-            var e = Configure(install, port, timeoutSec, path, windows);
+            var e = Configure(install, port, timeoutSec, path, windows, headerFile: headerFile);
             if (e is not null) error ??= $"{path}: {e}";
         }
         return error;
@@ -210,7 +222,8 @@ public static class CursorHook
             if (!File.Exists(path)) return 0;
             var root = JsonNode.Parse(File.ReadAllText(path), documentOptions: new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
             return root is JsonObject obj && obj["hooks"] is JsonObject hooks
-                ? Events.Count(ev => hooks[ev] is JsonArray list && list.Any(IsOurs))
+                // an entry from before the local key counts as missing, so the page offers Install, which writes it anew
+                ? Events.Count(ev => hooks[ev] is JsonArray list && list.Any(h => IsOurs(h) && LocalAuthHooks.Current(h)))
                 : 0;
         }
         catch { return 0; }
@@ -229,7 +242,7 @@ public static class CursorHook
     /// can be read: a share that stopped answering could still hold the hook.
     /// </summary>
     internal static string? Configure(bool install, int port, int timeoutSec, string path, bool windows, string? reachable = null,
-        Action<string>? wrote = null)
+        Action<string>? wrote = null, string? headerFile = null)
     {
         try
         {
@@ -277,7 +290,7 @@ public static class CursorHook
                 if (install)
                     list.Add(new JsonObject
                     {
-                        ["command"] = HookCommand(port, windows),
+                        ["command"] = HookCommand(port, windows, headerFile),
                         // the phone's time to answer plus a margin, so Cursor does not give up on a pending request
                         ["timeout"] = Math.Clamp(timeoutSec, 10, 3600) + 15,
                     });
