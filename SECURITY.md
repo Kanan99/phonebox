@@ -33,7 +33,10 @@ and open that page, so the link never appears on a command line, which other use
 browser is often a snap that cannot read that folder, the plain page opens and the link is printed on the terminal
 only. The coding-agent hooks read the key from `local-auth.header` when they run. Without the key only the settings
 page's static files, the Spotify sign-in's return and a bare `/api/info` answer, and the webhook endpoints take the
-webhook key; none of those count as the phone. This keeps other users of the computer, sandboxed apps and containers on
+webhook key for sending only; none of those count as the phone. The webhook key (here and over Wi-Fi) opens
+`POST`/`PUT /api/push/<key>`, `POST /api/notify`, `POST /api/goto/…` and `POST /api/refresh`: it cannot read or delete
+pushed values, which can be MQTT sensor readings, takes `?token=` only on those sends, and cannot write a key that MQTT
+fills (403). This keeps other users of the computer, sandboxed apps and containers on
 the loopback away from the settings' secrets, commands and prompts; programs running as your own user can read the key,
 as they can read `config.json`.
 

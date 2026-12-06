@@ -13,7 +13,8 @@ namespace PhoneBox.Agent;
 /// sandboxed app, a container on the host network) that is not only the user's own: without a key any of them could read
 /// the settings' secrets, rewrite them, run shortcut commands and answer coding-agent prompts. So every request on the
 /// local port carries the key, apart from a few that hold nothing (the settings page's HTML, the panel's files, a
-/// "the agent is up" check, the Spotify sign-in's return), and the webhook endpoints also take the webhook key.
+/// "the agent is up" check, the Spotify sign-in's return), and the webhook endpoints also take the webhook key, for sending
+/// only (<see cref="Lan.IsWebhookSend"/>).
 /// <list type="bullet">
 /// <item>The key is 32 random bytes in <c>local-key</c> next to the config file in use (owner-only), so a <c>--config</c>
 /// test instance has its own. <c>local-auth.header</c> beside it holds the same key as a header line, for
@@ -63,6 +64,8 @@ public sealed class LocalAuth
     internal static readonly string[] ImagePaths =
         ["/api/shortcuts/icon", "/api/wallpaper", "/api/art", "/api/controls/radio-logo", "/api/discord/img", "/api/apps/icon", "/api/steam/cover"];
     internal const string GuestItem = "PhoneBox.LocalGuest";
+    /// <summary>ctx.Items: let in with the webhook key rather than the local key (see <see cref="CameWithWebhookKey"/>).</summary>
+    internal const string WebhookItem = "PhoneBox.LocalWebhook";
     internal static readonly TimeSpan CodeLifetime = TimeSpan.FromMinutes(10);
     internal const int LoginsPerMinute = 10;
     /// <summary>Signed-in browsers kept at once; a new one beyond that ends the one used longest ago.</summary>
@@ -568,16 +571,22 @@ public sealed class LocalAuth
             ctx.Items[GuestItem] = true;
             return Admission.Open;
         }
-        // the webhook key works here as on the Wi-Fi port, so a script can use one key from this computer and others
-        if (Lan.IsWebhook(path) && !string.IsNullOrEmpty(lan.WebhookToken)
-            && (Lan.Matches(req.Headers.Authorization, lan.WebhookToken) || Lan.MatchesQuery(req.Query["token"], lan.WebhookToken)))
+        // the webhook key works here as on the Wi-Fi port, with the same limits (it only sends, ?token= only on a send), so a
+        // script can use one key from this computer and others; reading or deleting pushed values takes the local key
+        if (Lan.CarriesWebhookKey(lan, req.Method, path, req.Headers.Authorization, req.Query["token"]))
+        {
+            ctx.Items[WebhookItem] = true; // the gate refuses it a key MQTT owns, as on Wi-Fi
             return Admission.Open;
+        }
         await RefuseAsync(ctx, StatusCodes.Status401Unauthorized);
         return Admission.Answered;
     }
 
     /// <summary>True for an /api/info request that carried no key (see <see cref="AdmitAsync"/>).</summary>
     public static bool IsGuest(HttpContext ctx) => ctx.Items.ContainsKey(GuestItem);
+
+    /// <summary>True for a request let in with the webhook key, not the local key (see <see cref="AdmitAsync"/>).</summary>
+    public static bool CameWithWebhookKey(HttpContext ctx) => ctx.Items.ContainsKey(WebhookItem);
 
     // The key file's path is not a secret, and the settings page shows it so the user can paste the key. A hook gets an
     // empty body: whatever it printed would be taken as its answer (Cursor blocks the command on one it cannot read).

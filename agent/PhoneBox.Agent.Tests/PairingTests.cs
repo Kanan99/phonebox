@@ -133,6 +133,50 @@ public sealed class PairingTests
         Assert.Equal(Lan.LanAccess.Denied, Lan.AuthorizeRequest(disabled, "POST", "/api/pair/claim", "", null, null));
     }
 
+    // The webhook key travels in URLs and sits in scripts on other machines: it may send, never read or delete (S3).
+    [Theory]
+    [InlineData("POST", "/api/push/ci", true)]
+    [InlineData("PUT", "/api/push/ci", true)]
+    [InlineData("POST", "/api/notify", true)]
+    [InlineData("POST", "/api/goto/2", true)]
+    [InlineData("POST", "/api/refresh", true)]
+    [InlineData("POST", "/api/notify/", true)]   // one trailing slash, as routing allows (and as before S3)
+    [InlineData("POST", "/api/refresh/", true)]
+    [InlineData("POST", "/api/notify//", false)]
+    [InlineData("GET", "/api/push", false)]
+    [InlineData("GET", "/api/push/ci", false)]
+    [InlineData("DELETE", "/api/push/ci", false)]
+    [InlineData("DELETE", "/api/push", false)]
+    [InlineData("POST", "/api/push", false)]
+    [InlineData("POST", "/api/push/a/b", false)]
+    [InlineData("POST", "/api/goto", false)]
+    [InlineData("GET", "/api/refresh", false)]
+    public void TheWebhookKeyOnlySends(string method, string path, bool allowed)
+    {
+        var lan = new LanConfig { Enabled = true, Port = 8766, Token = "phone-tok", WebhookToken = "hook-tok" };
+        var expected = allowed ? Lan.LanAccess.Webhook : Lan.LanAccess.Denied;
+        Assert.Equal(expected, Lan.AuthorizeRequest(lan, method, path, "", "Bearer hook-tok", null));
+        Assert.Equal(expected, Lan.AuthorizeRequest(lan, method, path, "", null, "hook-tok")); // ?token= likewise: only on a send
+        // the phone's key reaches every webhook path, reading included
+        Assert.Equal(Lan.LanAccess.Phone, Lan.AuthorizeRequest(lan, method, path, "", "Bearer phone-tok", null));
+    }
+
+    [Fact]
+    public void AWebhookCannotWriteAKeyMqttFills()
+    {
+        var mqtt = MqttConfig.Normalized(new MqttConfig
+        {
+            Subscriptions = [new MqttSubscription { Topic = "home/temp", Key = "temp" }],
+            Actions = [new MqttAction { Id = "lock", Kind = MqttAction.Toggle, Topic = "home/lock/set", Payload = "ON", PayloadOff = "OFF", StateKey = "lock-state" }],
+        });
+        Assert.Contains("\"temp\"", Lan.WebhookWriteRefusal(mqtt, "POST", "/api/push/temp"));
+        Assert.NotNull(Lan.WebhookWriteRefusal(mqtt, "PUT", "/api/push/temp/"));
+        Assert.NotNull(Lan.WebhookWriteRefusal(mqtt, "POST", "/api/push/lock-state"));
+        Assert.Null(Lan.WebhookWriteRefusal(mqtt, "POST", "/api/push/other"));
+        Assert.Null(Lan.WebhookWriteRefusal(mqtt, "POST", "/api/notify"));
+        Assert.Null(Lan.WebhookWriteRefusal(new MqttConfig(), "POST", "/api/push/temp"));
+    }
+
     // Both keys with one value (a hand-edited config): every webhook sender would hold the phone key too.
     [Fact]
     public void ASharedPhoneAndWebhookKeyIsNotAPhoneKeyAndCannotBeSaved()

@@ -39,7 +39,9 @@ In **Settings › General › MQTT**, under **Subscriptions**, each row puts the
 
 The value is then in the push store like one posted to `/api/push/<key>`: a **Pushed value** widget
 with that key shows it, a rule can compare it ("a pushed value is above…", "has had no update for N seconds") and
-`GET /api/push` lists it. Nothing else of MQTT reaches the phone, and no topic does.
+`GET /api/push` lists it (with the local key or the phone's; never with the webhook key, which only sends). Nothing else
+of MQTT reaches the phone, and no topic does. A webhook cannot write a subscription's key or an action's state key: with
+the webhook key that push is refused (403), so a webhook sender cannot fake a reading or the state a toggle acts on.
 
 - **One row, one key.** A wildcard never makes keys: every message that matches a row updates that row's key, the
   newest one winning. A busy broker (`#`) therefore cannot fill the push store, which holds 200 keys in all, webhooks
@@ -163,7 +165,7 @@ In **Settings › General › MQTT**, under **Actions**, each row is something t
 | Topic | Where it publishes: no `+` or `#`, and not a broker topic that starts with `$` |
 | Message | A button's message; a toggle's on message; a slider's message, with `{value}` where the number goes (`{"brightness":{value}}`) |
 | Off message | A toggle's off message |
-| State key | A pushed value, usually a subscription's key: whether a toggle is on, where a slider stands |
+| State key | A pushed value, usually a subscription's key: whether a toggle is on, where a slider stands. The webhook key cannot write it (the local key can) |
 | Lowest, Highest, Step | A slider's range |
 | QoS | 0, 1 or 2 (0 by default) |
 | Retain | **Off by default.** A retained command is delivered again whenever a device subscribes, which for most boards is right after it connects or restarts: a retained "open" on a lock opens it again after a power cut. Leave it off unless you are sure |

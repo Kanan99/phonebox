@@ -61,6 +61,19 @@ internal sealed class RequestGate(int localPort, string[] sameOrigins, UsbLink u
         return false;
     }
 
+    /// <summary>
+    /// A request let in with the webhook key (on Wi-Fi or the local port) that writes a key MQTT owns: answered here with
+    /// 403 and the reason, so the sender sees why (see <see cref="Lan.WebhookWriteRefusal"/>).
+    /// </summary>
+    private async Task<bool> RefusedWebhookWriteAsync(HttpContext ctx)
+    {
+        if (Lan.WebhookWriteRefusal(config.Get().Mqtt, ctx.Request.Method, ctx.Request.Path) is not { } error) return false;
+        ctx.Response.StatusCode = StatusCodes.Status403Forbidden;
+        ctx.Response.Headers.CacheControl = "no-store";
+        await ctx.Response.WriteAsJsonAsync(new { error });
+        return true;
+    }
+
     public async Task InvokeAsync(HttpContext ctx, Func<Task> next)
     {
         var origin = ctx.Request.Headers.Origin.ToString();
@@ -77,8 +90,9 @@ internal sealed class RequestGate(int localPort, string[] sameOrigins, UsbLink u
         }
         else if (lanPort is { } wifi && ctx.Connection.LocalPort == wifi && ctx.Request.IsHttps)
         {
-            // The phone's key opens the panel API; the separate webhook key opens only the webhook endpoints, in a header
-            // or, for senders that cannot set headers, in ?token= (URLs end up in logs, so it must not be the phone's key).
+            // The phone's key opens the panel API; the separate webhook key only sends to the webhook endpoints (never
+            // reads or deletes pushed values), in a header or, for senders that cannot set headers, in ?token= (URLs end
+            // up in logs, so it must not be the phone's key).
             var lan = config.Get().Lan;
             var access = Lan.AuthorizeRequest(lan, ctx.Request.Method, ctx.Request.Path, origin,
                 ctx.Request.Headers.Authorization, ctx.Request.Query["token"]);
@@ -89,6 +103,7 @@ internal sealed class RequestGate(int localPort, string[] sameOrigins, UsbLink u
             }
             if (access is Lan.LanAccess.PairingClaim or Lan.LanAccess.Webhook)
             {
+                if (access == Lan.LanAccess.Webhook && await RefusedWebhookWriteAsync(ctx)) return;
                 // pairing claims and webhooks must not touch phone registry, app version or "phone connected" updates
                 if (access == Lan.LanAccess.PairingClaim)
                     ctx.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpMaxRequestBodySizeFeature>()!.MaxRequestBodySize = 1024;
@@ -111,6 +126,7 @@ internal sealed class RequestGate(int localPort, string[] sameOrigins, UsbLink u
             if (admission == LocalAuth.Admission.Answered) return;
             if (admission == LocalAuth.Admission.Open)
             {
+                if (LocalAuth.CameWithWebhookKey(ctx) && await RefusedWebhookWriteAsync(ctx)) return;
                 // let in without the local key (the page's files, a webhook with its own key): it must not act as the phone
                 ctx.Response.Headers.CacheControl = "no-store";
                 ctx.Response.Headers["X-Frame-Options"] = ctx.Request.Path.StartsWithSegments("/panel") ? "SAMEORIGIN" : "DENY";

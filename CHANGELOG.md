@@ -10,6 +10,14 @@
   The pairing and switch buttons ignore taps through another app's window drawn on top and work only half a second
   after the dialog appears, and the computer name from the link loses invisible and right-to-left override characters
   that could disguise it.
+- Security: the webhook key can only send. It opens `POST`/`PUT /api/push/<key>`, `POST /api/notify`,
+  `POST /api/goto/…` and `POST /api/refresh`, on Wi-Fi and on `127.0.0.1` alike. It used to read every pushed value,
+  MQTT sensor readings included, and overwrite or delete any key, though it travels in URLs (`?token=`) and sits in
+  scripts on other machines. `?token=` is now taken only on those sends, and a push with the webhook key to a key that
+  MQTT fills (a subscription's key or an action's state key) answers 403 with the reason, so a webhook cannot fake a
+  reading or the state a toggle acts on. **Breaking** for anyone reading pushed values with the webhook key:
+  `GET /api/push[/<key>]` and `DELETE /api/push[/<key>]` now need the local key on this computer (or the phone's key over
+  Wi-Fi), and answer 401 (local) or 403 (Wi-Fi) with the webhook key.
 - Security: the local port (`127.0.0.1:8765`) now needs a key. Any program on the computer could use it, including
   another user's on a shared computer, a sandboxed app or a container on the host network, and read every secret in
   the settings, change them, run shortcut commands and answer coding-agent prompts. The agent keeps a random key in

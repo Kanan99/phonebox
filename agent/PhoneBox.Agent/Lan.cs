@@ -172,10 +172,72 @@ public static class Lan
     /// </summary>
     public static bool IsPairingClaim(string method, PathString path) => method == "POST" && path == "/api/pair/claim";
 
-    /// <summary>The webhook API: other machines on the network (or Tailscale) may push data with the same token.</summary>
+    /// <summary>
+    /// The webhook API's paths, which the Wi-Fi port serves: the phone's key reaches all of them (the phone reads the
+    /// pushed values). The webhook key opens only part of them: see <see cref="IsWebhookSend"/>.
+    /// </summary>
     public static bool IsWebhook(PathString path) =>
         path.StartsWithSegments("/api/push") || path.StartsWithSegments("/api/notify")
         || path.StartsWithSegments("/api/goto") || path.StartsWithSegments("/api/refresh");
+
+    /// <summary>
+    /// What the webhook key opens: sending, nothing else. POST/PUT /api/push/{key}, POST /api/notify, POST /api/goto/{page}
+    /// and POST /api/refresh. That key travels in URLs (?token=) and sits in scripts on other machines, so it must not read
+    /// the pushed values (MQTT sensor readings among them) or delete them: GET and DELETE on /api/push need the phone's key
+    /// on Wi-Fi or the local key on this computer. A push must name exactly one key, so the MQTT check
+    /// (<see cref="WebhookWriteRefusal"/>) sees the key the endpoint writes.
+    /// </summary>
+    public static bool IsWebhookSend(string method, PathString path)
+    {
+        var post = HttpMethods.IsPost(method);
+        // one trailing slash allowed, as routing (and the push and goto checks below) allow it
+        if (post && (path == "/api/notify" || path == "/api/notify/" || path == "/api/refresh" || path == "/api/refresh/")) return true;
+        if (post && path.StartsWithSegments("/api/goto", out var page)) return OneSegment(page) is not null;
+        return PushKey(method, path) is not null;
+    }
+
+    /// <summary>The key of a POST/PUT /api/push/{key}, or null for any other request.</summary>
+    internal static string? PushKey(string method, PathString path) =>
+        (HttpMethods.IsPost(method) || HttpMethods.IsPut(method)) && path.StartsWithSegments("/api/push", out var rest) ? OneSegment(rest) : null;
+
+    // "/key", or "/key/" (routing ignores a trailing slash), is "key"; no segment or more than one is null
+    private static string? OneSegment(PathString rest)
+    {
+        var s = rest.Value ?? "";
+        if (s.Length < 2 || s[0] != '/') return null;
+        s = s.EndsWith('/') ? s[1..^1] : s[1..];
+        return s.Length == 0 || s.Contains('/') ? null : s;
+    }
+
+    /// <summary>
+    /// True when a request carries the webhook key for something that key may do (<see cref="IsWebhookSend"/>): in
+    /// <c>Authorization: Bearer</c>, or in <c>?token=</c> for senders that cannot set headers. Every send is a POST or a
+    /// PUT, so a key in a URL never opens a GET, the kind of link that ends up in browser histories and chat previews.
+    /// The Wi-Fi port and the local port both decide with this.
+    /// </summary>
+    internal static bool CarriesWebhookKey(LanConfig lan, string method, PathString path, string? authorization, string? queryToken) =>
+        IsWebhookSend(method, path) && !string.IsNullOrEmpty(lan.WebhookToken)
+        && (Matches(authorization, lan.WebhookToken) || MatchesQuery(queryToken, lan.WebhookToken));
+
+    /// <summary>
+    /// The push keys MQTT fills: the subscriptions' keys and the actions' state keys. A toggle action picks its on or off
+    /// message from its state key, and a rule can run a shortcut on a reading, so a webhook sender (whose key is in URLs
+    /// and on other machines) could otherwise fake a sensor or make the next tap on a lock send the wrong command. They
+    /// stay MQTT's while they are in the settings, MQTT on or off, so switching MQTT off for a while does not hand them over.
+    /// </summary>
+    internal static bool MqttOwns(MqttConfig mqtt, string key) =>
+        mqtt.Subscriptions.Any(s => string.Equals(s.Key, key, StringComparison.Ordinal))
+        || mqtt.Actions.Any(a => string.Equals(a.StateKey, key, StringComparison.Ordinal));
+
+    /// <summary>
+    /// Why a request let in with the webhook key may not go on, or null when it may: a push to a key MQTT owns (see
+    /// <see cref="MqttOwns"/>). The gate answers 403 with this as the error. The phone's key and the local key may write
+    /// any key: they already hold the settings.
+    /// </summary>
+    internal static string? WebhookWriteRefusal(MqttConfig mqtt, string method, PathString path) =>
+        PushKey(method, path) is { } key && MqttOwns(mqtt, key)
+            ? $"the key \"{key}\" is filled by MQTT (Settings › General › MQTT), so the webhook key cannot write it"
+            : null;
 
     internal enum LanAccess { Denied, Phone, Webhook, PairingClaim }
 
@@ -186,9 +248,8 @@ public static class Lan
         // and the agent cannot tell them apart, so that value is not trusted as a phone key until one of them changes.
         var sharedKey = string.Equals(lan.Token, lan.WebhookToken, StringComparison.Ordinal);
         if (!sharedKey && !string.IsNullOrEmpty(lan.Token) && Matches(authorization, lan.Token)) return LanAccess.Phone;
-        if (IsWebhook(path) && !string.IsNullOrEmpty(lan.WebhookToken)
-            && (Matches(authorization, lan.WebhookToken) || MatchesQuery(queryToken, lan.WebhookToken)))
-            return LanAccess.Webhook;
+        // the webhook key only sends: GET/DELETE /api/push with it is refused like any path it does not open
+        if (CarriesWebhookKey(lan, method, path, authorization, queryToken)) return LanAccess.Webhook;
         if (IsPairingClaim(method, path)) return LanAccess.PairingClaim;
         return LanAccess.Denied;
     }

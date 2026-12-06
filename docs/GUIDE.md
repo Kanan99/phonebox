@@ -763,15 +763,25 @@ curl -X POST http://127.0.0.1:8765/api/refresh -H "$KEY"                        
 | `ttl` | Seconds until the value disappears (also `?ttl=`). |
 
 Notifications take `title`, `text`, `level`, `vibrate`, `seconds`, `wake` (light up the night screen) and `page`.
-`GET /api/push` lists the values and `DELETE /api/push/<key>` removes one; values survive restarts. The messages of an MQTT
-topic can fill a key as well: see [MQTT.md](MQTT.md#subscriptions).
+`PUT /api/push/<key>` works like `POST`. Values survive restarts. The messages of an MQTT topic can fill a key as well:
+see [MQTT.md](MQTT.md#subscriptions).
 
 The webhook key goes in `Authorization: Bearer <key>`, or in `?token=<key>` for senders that cannot set headers. On
 this PC the agent's local key works too: `curl -H @"<settings folder>/local-auth.header" …`, where the settings folder
 is the one with `config.json` (`%APPDATA%\PhoneBox`, `~/.config/PhoneBox` or `~/Library/Application Support/PhoneBox`).
 Without either key the agent answers 401: earlier versions took webhooks from this PC with no key, so a script written
 for them needs one of the two now. With Wi-Fi on, other machines on the network or Tailscale can use the same endpoints
-on `https://<pc>:8766` with the webhook key. That key opens only the webhook endpoints, never the phone API.
+on `https://<pc>:8766` with the webhook key.
+
+**The webhook key only sends.** It opens `POST`/`PUT /api/push/<key>`, `POST /api/notify`, `POST /api/goto/…` and
+`POST /api/refresh`, and nothing else: never the phone API, and not reading or deleting pushed values. That key ends up in
+URLs and in scripts on other machines, and the pushed values can be sensor readings. `GET /api/push` (every value),
+`GET /api/push/<key>`, `DELETE /api/push/<key>` and `DELETE /api/push` (all of them) take the local key on this PC (or
+**Settings › Webhooks**, which lists and deletes them); with the webhook key they answer 401 on this PC and 403 over
+Wi-Fi. `?token=` is taken only on a `POST` or `PUT`. A key that MQTT fills (a subscription's key, or an action's state
+key) cannot be written with the webhook key: the agent answers 403 with
+`{"error":"the key \"<key>\" is filled by MQTT …"}`, so a webhook cannot fake a sensor reading or the state a toggle
+acts on. Use another key, or remove it from the MQTT settings.
 
 To show whether a GitHub Copilot CLI session is working or waiting for you (also from WSL2), see the
 [Copilot CLI guide](COPILOT-CLI.md).

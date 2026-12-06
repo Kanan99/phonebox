@@ -1049,7 +1049,7 @@
       's.wifi.turnOnFirst': 'Turn on “Let the phone connect without the USB cable”, click Save, then Restart to apply at the top',
       's.cd.offCmdPlaceholder': 'Command to switch off (optional)',
       's.cd.offCmdHint': 'empty = the same command',
-      's.wh.lanHint': 'From other machines on your network or Tailscale, with the webhook key (HTTPS with this PC\'s self-signed certificate, so curl needs -k). The key can also go in ?token= for senders that cannot set headers. It only opens the webhook endpoints, never the phone API; replace it if it leaks.',
+      's.wh.lanHint': 'From other machines on your network or Tailscale, with the webhook key (HTTPS with this PC\'s self-signed certificate, so curl needs -k). The key can also go in ?token= for senders that cannot set headers. It only sends (push, notify, go to a page, refresh): it cannot read or delete pushed values, nor write a key MQTT fills, and never opens the phone API. Replace it if it leaks.',
       's.wh.clickToCopy': 'Click to copy',
       's.wh.copied': 'Copied',
       's.js.automaticAll': '(automatic / all)',

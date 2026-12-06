@@ -50,7 +50,10 @@ public sealed class BridgeGateTests : IAsyncLifetime
     {
         static string Bool(bool b) => b ? "true" : "false";
         File.WriteAllText(_config, "{\"lan\":{\"enabled\":" + Bool(wifiOn) + ",\"token\":\"" + wifiKey + "\",\"webhookToken\":\"" + WebhookKey
-            + "\"},\"bridge\":{\"clipboard\":" + Bool(clipboard) + "}}");
+            + "\"},\"bridge\":{\"clipboard\":" + Bool(clipboard) + "}"
+            // keys MQTT fills: a subscription's and a toggle action's state key (MQTT itself off: they stay MQTT's)
+            + ",\"mqtt\":{\"subscriptions\":[{\"topic\":\"home/temp\",\"key\":\"sensor-temp\"}],\"actions\":[{\"id\":\"lock\","
+            + "\"kind\":\"toggle\",\"topic\":\"home/lock/set\",\"payload\":\"ON\",\"payloadOff\":\"OFF\",\"stateKey\":\"lock-state\"}]}}");
         File.SetLastWriteTimeUtc(_config, new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddSeconds(++_stamp));
     }
 
@@ -113,7 +116,15 @@ public sealed class BridgeGateTests : IAsyncLifetime
         app.MapGet("/favicon.ico", () => Results.Text("icon"));
         app.MapGet("/api/controls/spotify/callback", () => Results.Text("spotify"));
         app.MapGet("/api/info", (HttpContext ctx) => Results.Text(LocalAuth.IsGuest(ctx) ? "guest" : "full"));
-        app.MapPost("/api/push/{key}", (string key) => Results.Text("pushed " + key));
+        // the webhook API as Program.cs maps it
+        app.MapMethods("/api/push/{key}", ["POST", "PUT"], (string key) => Results.Text("pushed " + key));
+        app.MapGet("/api/push", () => Results.Text("every pushed value"));
+        app.MapGet("/api/push/{key}", (string key) => Results.Text("value of " + key));
+        app.MapDelete("/api/push/{key}", (string key) => Results.Text("deleted " + key));
+        app.MapDelete("/api/push", () => Results.Text("deleted all"));
+        app.MapPost("/api/notify", () => Results.Text("notified"));
+        app.MapPost("/api/goto/{page}", (string page) => Results.Text("went to " + page));
+        app.MapPost("/api/refresh", () => Results.Text("refreshed"));
         app.MapMethods("/api/wallpaper", ["GET", "POST"], () => Results.Text("picture"));
         app.MapGet("/api/wallpaper/x", () => Results.Text("other"));
         app.MapGet("/api/wallpaperx", () => Results.Text("other"));
@@ -352,6 +363,103 @@ public sealed class BridgeGateTests : IAsyncLifetime
         // not the rest of the API
         Assert.Equal(HttpStatusCode.Unauthorized, (await Local(HttpMethod.Get, "/api/settings", WithHeader("Authorization", "Bearer " + WebhookKey))).Status);
         Assert.Equal(HttpStatusCode.Unauthorized, (await Local(HttpMethod.Get, "/api/settings?token=" + WebhookKey)).Status);
+    }
+
+    // ---- the webhook key only sends (S3) ----
+
+    private async Task<(HttpStatusCode Status, string Body)> Wifi(HttpMethod method, string path, string? key, string? body = "21")
+    {
+        using var m = Message(method, Url("wifi", path), key);
+        if (body is not null && method != HttpMethod.Get && method != HttpMethod.Delete) m.Content = new StringContent(body);
+        using var res = await _http!.SendAsync(m);
+        return (res.StatusCode, await res.Content.ReadAsStringAsync());
+    }
+
+    private static readonly string[] WebhookSends = ["POST /api/push/temp", "PUT /api/push/temp", "POST /api/push/temp/", "POST /api/notify",
+        "POST /api/goto/music", "POST /api/goto/next", "POST /api/refresh"];
+
+    // reading or removing pushed values (MQTT readings among them), and anything that is not a send
+    private static readonly string[] NotWebhookSends = ["GET /api/push", "GET /api/push/temp", "GET /api/push/sensor-temp", "DELETE /api/push/temp",
+        "DELETE /api/push", "GET /api/notify", "GET /api/refresh", "POST /api/push", "POST /api/push/a/b", "PUT /api/notify"];
+
+    private static (HttpMethod Method, string Path) Split(string request) =>
+        (new HttpMethod(request[..request.IndexOf(' ')]), request[(request.IndexOf(' ') + 1)..]);
+
+    [Fact]
+    public async Task OnWifiTheWebhookKeySendsButCannotReadOrDelete()
+    {
+        foreach (var request in WebhookSends)
+        {
+            var (method, path) = Split(request);
+            Assert.True((await Wifi(method, path, WebhookKey)).Status == HttpStatusCode.OK, request + " with the webhook key");
+            Assert.True((await Wifi(method, path + "?token=" + WebhookKey, null)).Status == HttpStatusCode.OK, request + " with ?token=");
+        }
+        foreach (var request in NotWebhookSends)
+        {
+            var (method, path) = Split(request);
+            var sep = path.Contains('?') ? '&' : '?';
+            Assert.True((await Wifi(method, path, WebhookKey)).Status == HttpStatusCode.Forbidden, request + " with the webhook key");
+            Assert.True((await Wifi(method, path + sep + "token=" + WebhookKey, null)).Status == HttpStatusCode.Forbidden, request + " with ?token=");
+        }
+    }
+
+    [Fact]
+    public async Task OnWifiThePhonesKeyStillReadsAndDeletesPushedValues()
+    {
+        Assert.Equal((HttpStatusCode.OK, "every pushed value"), await Wifi(HttpMethod.Get, "/api/push", WifiKey));
+        Assert.Equal((HttpStatusCode.OK, "value of sensor-temp"), await Wifi(HttpMethod.Get, "/api/push/sensor-temp", WifiKey));
+        Assert.Equal((HttpStatusCode.OK, "deleted temp"), await Wifi(HttpMethod.Delete, "/api/push/temp", WifiKey));
+        // a key in the URL is never the phone's
+        Assert.Equal(HttpStatusCode.Forbidden, (await Wifi(HttpMethod.Get, "/api/push?token=" + WifiKey, null)).Status);
+    }
+
+    [Fact]
+    public async Task OnTheLocalPortTheWebhookKeySendsButCannotReadOrDelete()
+    {
+        foreach (var request in WebhookSends)
+        {
+            var (method, path) = Split(request);
+            Assert.True((await Local(method, path, WithHeader("Authorization", "Bearer " + WebhookKey), new StringContent("1"))).Status == HttpStatusCode.OK,
+                request + " with the webhook key");
+            Assert.True((await Local(method, path + "?token=" + WebhookKey, content: new StringContent("1"))).Status == HttpStatusCode.OK,
+                request + " with ?token=");
+        }
+        foreach (var request in NotWebhookSends)
+        {
+            var (method, path) = Split(request);
+            var refused = await Local(method, path, WithHeader("Authorization", "Bearer " + WebhookKey));
+            Assert.True(refused.Status == HttpStatusCode.Unauthorized, request + " with the webhook key");
+            Assert.Contains("local-key", refused.Body);
+            Assert.True((await Local(method, path + "?token=" + WebhookKey)).Status == HttpStatusCode.Unauthorized, request + " with ?token=");
+        }
+        // the local key reads and deletes them
+        Assert.Equal("every pushed value", (await Local(HttpMethod.Get, "/api/push", WithHeader(LocalAuth.Header, LocalKey))).Body);
+        Assert.Equal("deleted temp", (await Local(HttpMethod.Delete, "/api/push/temp", WithHeader(LocalAuth.Header, LocalKey))).Body);
+    }
+
+    [Theory]
+    [InlineData("wifi", "/api/push/sensor-temp")]   // a subscription's key
+    [InlineData("wifi", "/api/push/lock-state")]    // a toggle's state key: a fake "on" would make the next tap send "off"
+    [InlineData("wifi", "/api/push/sensor-temp/")]
+    [InlineData("local", "/api/push/sensor-temp")]
+    [InlineData("local", "/api/push/lock-state")]
+    public async Task TheWebhookKeyCannotWriteAKeyMqttFills(string via, string path)
+    {
+        foreach (var method in new[] { HttpMethod.Post, HttpMethod.Put })
+        {
+            HttpStatusCode status;
+            string body;
+            if (via == "wifi") (status, body) = await Wifi(method, path + "?token=" + WebhookKey, null, "99");
+            else (status, body, _) = await Local(method, path, WithHeader("Authorization", "Bearer " + WebhookKey), new StringContent("99"));
+            Assert.Equal(HttpStatusCode.Forbidden, status);
+            Assert.Contains("filled by MQTT", body);
+            Assert.DoesNotContain("pushed", body);
+        }
+        // the phone's key and the local key hold the settings already: they may
+        var allowed = via == "wifi"
+            ? (await Wifi(HttpMethod.Post, path, WifiKey)).Status
+            : (await Local(HttpMethod.Post, path, WithHeader(LocalAuth.Header, LocalKey), new StringContent("1"))).Status;
+        Assert.Equal(HttpStatusCode.OK, allowed);
     }
 
     [Fact]

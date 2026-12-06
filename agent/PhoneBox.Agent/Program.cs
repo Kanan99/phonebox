@@ -637,7 +637,8 @@ app.MapGet("/api/catalog", () => Results.Text($"{{\"cols\":{Catalog.Cols},\"rows
 
 // ---------------------------------------------------------------- webhook API: push data and events into the panel
 // POST /api/push/{key}       body: JSON or plain text (or ?value=); optional ?ttl=seconds. Shown by "push" widgets.
-// DELETE /api/push/{key}     removes a value; GET /api/push lists them.
+// DELETE /api/push/{key}     removes a value; GET /api/push lists them. Both need the phone's key (Wi-Fi) or the local
+//                            key: the webhook key only sends (Lan.IsWebhookSend), and never to a key MQTT fills.
 // POST /api/notify           {"title","text","level":"info|ok|warn|error","vibrate":true,"page":"<page id>","seconds":5} or plain text
 // POST /api/goto/{page}      switches the phone to a page (id, or 1-based number)
 // POST /api/goto/next|prev   switches the phone to the next or previous page; the phone resolves it (#616)
