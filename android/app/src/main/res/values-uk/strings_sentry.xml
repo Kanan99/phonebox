@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="sentry_channel">Sentry</string>
+    <string name="sentry_armed">PhoneBox Sentry увімкнено</string>
+    <string name="sentry_armed_text">Камера стежить за рухом і надсилає фото на ваш комп’ютер.</string>
+    <string name="sentry_photo">PhoneBox Sentry робить знімок</string>
+    <string name="sentry_disarm">Вимкнути</string>
+    <string name="sentry_camera_title">Sentry потрібна камера</string>
+    <string name="sentry_camera_denied">Без камери Sentry не може помічати рух і робити знімки. PhoneBox використовує її лише поки Sentry увімкнено або робить знімок на ваш запит і надсилає знімки лише на ваш комп’ютер.</string>
+    <string name="sentry_camera_settings">Щоб користуватися Sentry, дозвольте PhoneBox доступ до камери в налаштуваннях Android (Додатки › PhoneBox › Дозволи) і спробуйте ще раз.</string>
+    <string name="sentry_open_settings">Відкрити налаштування</string>
+</resources>

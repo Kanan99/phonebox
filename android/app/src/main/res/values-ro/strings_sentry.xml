@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="sentry_channel">Sentry</string>
+    <string name="sentry_armed">PhoneBox Sentry este armat</string>
+    <string name="sentry_armed_text">Camera urmărește mișcarea și trimite fotografii la computerul tău.</string>
+    <string name="sentry_photo">PhoneBox Sentry face o fotografie</string>
+    <string name="sentry_disarm">Dezarmează</string>
+    <string name="sentry_camera_title">Sentry are nevoie de cameră</string>
+    <string name="sentry_camera_denied">Fără cameră, Sentry nu poate observa mișcarea și nu poate face fotografii. PhoneBox o folosește doar cât timp Sentry este armat sau face o fotografie pe care ai cerut-o și trimite fotografiile doar la computerul tău.</string>
+    <string name="sentry_camera_settings">Pentru a folosi Sentry, permite camera pentru PhoneBox în setările Android (Aplicații › PhoneBox › Permisiuni), apoi încearcă din nou.</string>
+    <string name="sentry_open_settings">Deschide setările</string>
+</resources>

@@ -16,6 +16,14 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- Dictation widget only: asked for the first time its microphone button is tapped -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- Sentry only (the phone as a security camera for the computer): asked the first time Sentry is armed or asked for a
+         photo on this phone. The camera service runs only while Sentry is armed or taking that one photo. -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
+    <!-- a phone or tablet without a camera still installs the panel; Sentry then says it has no camera -->
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.camera.front" android:required="false" />
+    <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
 
     <!-- Android 11+: the speech recognizer has to be visible to the app (Dictation widget) -->
     <queries>
@@ -169,6 +177,13 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Shares the clipboard with the paired computer while the user has Phone bridge turned on" />
         </service>
+
+        <!-- Sentry: started only by the panel while it is on screen (Android 14 lets a camera service start only then);
+             not exported, so no other app can arm it or ask it for a photo. -->
+        <service
+            android:name=".SentryService"
+            android:exported="false"
+            android:foregroundServiceType="camera" />
 
         <!-- Phone bridge notifications: sees the phone's notifications to show them on the Mac. Disabled until the notification
              switch is on (BridgeEntryPoints), so it is not in the system's Notification access list for anyone else. -->

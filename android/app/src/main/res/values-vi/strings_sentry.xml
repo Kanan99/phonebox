@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="sentry_channel">Sentry</string>
+    <string name="sentry_armed">PhoneBox Sentry đang bật</string>
+    <string name="sentry_armed_text">Camera theo dõi chuyển động và gửi ảnh đến máy tính của bạn.</string>
+    <string name="sentry_photo">PhoneBox Sentry đang chụp ảnh</string>
+    <string name="sentry_disarm">Tắt</string>
+    <string name="sentry_camera_title">Sentry cần camera</string>
+    <string name="sentry_camera_denied">Không có camera, Sentry không thể phát hiện chuyển động hay chụp ảnh. PhoneBox chỉ dùng camera khi Sentry đang bật hoặc đang chụp ảnh bạn yêu cầu, và chỉ gửi ảnh đến máy tính của bạn.</string>
+    <string name="sentry_camera_settings">Để dùng Sentry, hãy cho phép PhoneBox dùng camera trong cài đặt Android (Ứng dụng › PhoneBox › Quyền), rồi thử lại.</string>
+    <string name="sentry_open_settings">Mở cài đặt</string>
+</resources>

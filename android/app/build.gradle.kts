@@ -61,6 +61,14 @@ android {
 
 dependencies {
     implementation("androidx.webkit:webkit:1.12.1")
+    // Sentry's camera. 1.4.2 is the newest CameraX that still runs on Android 5 (1.5 needs API 23, 1.6 also compileSdk 36
+    // and AGP 8.9), and the newest that builds with compileSdk 35 here.
+    val cameraX = "1.4.2"
+    implementation("androidx.camera:camera-core:$cameraX")
+    implementation("androidx.camera:camera-camera2:$cameraX")
+    implementation("androidx.camera:camera-lifecycle:$cameraX")
+    // the service is its own LifecycleOwner for CameraX; CameraX alone would bring only lifecycle 2.1
+    implementation("androidx.lifecycle:lifecycle-runtime:2.8.7")
     androidTestImplementation("androidx.test:runner:1.6.2")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
     testImplementation("junit:junit:4.13.2")

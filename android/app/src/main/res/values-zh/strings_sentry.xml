@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="sentry_channel">Sentry</string>
+    <string name="sentry_armed">PhoneBox Sentry 已布防</string>
+    <string name="sentry_armed_text">摄像头正在监测移动，并把照片发送到你的电脑。</string>
+    <string name="sentry_photo">PhoneBox Sentry 正在拍照</string>
+    <string name="sentry_disarm">撤防</string>
+    <string name="sentry_camera_title">Sentry 需要使用摄像头</string>
+    <string name="sentry_camera_denied">没有摄像头，Sentry 无法发现移动，也无法拍照。PhoneBox 只在 Sentry 布防时或为你要求的照片拍摄时使用摄像头，并且只把照片发送到你的电脑。</string>
+    <string name="sentry_camera_settings">要使用 Sentry，请在 Android 设置中允许 PhoneBox 使用摄像头（应用 › PhoneBox › 权限），然后重试。</string>
+    <string name="sentry_open_settings">打开设置</string>
+</resources>

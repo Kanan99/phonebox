@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="sentry_channel">Sentry</string>
+    <string name="sentry_armed">PhoneBox Sentry في وضع الحراسة</string>
+    <string name="sentry_armed_text">تراقب الكاميرا الحركة وترسل الصور إلى حاسوبك.</string>
+    <string name="sentry_photo">PhoneBox Sentry يلتقط صورة</string>
+    <string name="sentry_disarm">إيقاف الحراسة</string>
+    <string name="sentry_camera_title">يحتاج Sentry إلى الكاميرا</string>
+    <string name="sentry_camera_denied">من دون الكاميرا لا يستطيع Sentry ملاحظة الحركة أو التقاط الصور. لا يستخدمها PhoneBox إلا أثناء الحراسة أو عند التقاط صورة طلبتها، ولا يرسل الصور إلا إلى حاسوبك.</string>
+    <string name="sentry_camera_settings">لاستخدام Sentry، اسمح لـ PhoneBox باستخدام الكاميرا في إعدادات Android (التطبيقات › PhoneBox › الأذونات)، ثم أعد المحاولة.</string>
+    <string name="sentry_open_settings">فتح الإعدادات</string>
+</resources>

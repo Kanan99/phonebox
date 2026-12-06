@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="sentry_channel">Sentry</string>
+    <string name="sentry_armed">PhoneBox Sentry je aktivní</string>
+    <string name="sentry_armed_text">Fotoaparát hlídá pohyb a posílá fotky do vašeho počítače.</string>
+    <string name="sentry_photo">PhoneBox Sentry pořizuje fotku</string>
+    <string name="sentry_disarm">Deaktivovat</string>
+    <string name="sentry_camera_title">Sentry potřebuje fotoaparát</string>
+    <string name="sentry_camera_denied">Bez fotoaparátu Sentry nezaznamená pohyb ani nepořídí fotky. PhoneBox ho používá jen tehdy, když je Sentry aktivní nebo pořizuje fotku, o kterou jste požádali, a fotky posílá jen do vašeho počítače.</string>
+    <string name="sentry_camera_settings">Chcete-li používat Sentry, povolte PhoneBoxu fotoaparát v nastavení Androidu (Aplikace › PhoneBox › Oprávnění) a zkuste to znovu.</string>
+    <string name="sentry_open_settings">Otevřít nastavení</string>
+</resources>

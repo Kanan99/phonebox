@@ -1,5 +1,6 @@
 package net.oxog.phonebox.deskpanel
 import android.annotation.SuppressLint
+import android.Manifest
 import android.app.Activity
 import android.app.ActivityManager
 import android.app.AlertDialog
@@ -23,6 +24,7 @@ import android.os.SystemClock
 import android.os.Bundle
 import android.os.Build
 import android.os.VibrationEffect
+import android.provider.Settings
 import android.os.Vibrator
 import android.text.format.DateFormat
 import android.util.Log
@@ -834,12 +836,90 @@ class MainActivity : Activity(), SensorEventListener {
         hideSystemUi()
         sensors?.getDefaultSensor(Sensor.TYPE_LIGHT)?.let { sensors?.registerListener(this, it, SensorManager.SENSOR_DELAY_NORMAL) }
         sensors?.getDefaultSensor(Sensor.TYPE_PROXIMITY)?.let { sensors?.registerListener(this, it, SensorManager.SENSOR_DELAY_NORMAL) }
+        SentryService.onChange = { pushSentryStatus() }
+        pushSentryStatus() // it may have stopped (disarmed from the computer, from its notification) while the panel was away
+        // the camera was just allowed: the permission dialog paused the panel, and only a visible panel may start the service
+        pendingSentry?.let { pendingSentry = null; if (sentryPermission() == "granted") it() }
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == Dictation.PERMISSION_REQUEST)
             dictation.onPermission(grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED)
+        if (requestCode == SENTRY_PERMISSION_REQUEST) {
+            val i = permissions.indexOf(Manifest.permission.CAMERA)
+            // granted: onResume (which follows the dialog) starts what was asked for; refused: say why it matters
+            if (i < 0 || grantResults.getOrNull(i) != PackageManager.PERMISSION_GRANTED) {
+                pendingSentry = null
+                showSentryCameraRefused()
+            }
+            pushSentryStatus()
+        }
+    }
+
+    // --------------------------------------------------------------------------- Sentry
+    //
+    // The phone as a security camera (SentryService). Android 14 lets a camera service start only while the app is in
+    // the foreground, so every start goes through here and only while the panel is resumed; the panel's widget and its
+    // push from the computer call in through the bridge. A start that first needs the camera permission waits in
+    // pendingSentry until the dialog has closed and the panel is resumed again.
+
+    private var pendingSentry: (() -> Unit)? = null
+
+    private fun sentryPermission(): String = when {
+        Build.VERSION.SDK_INT < 23 || checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED -> "granted"
+        panelPreferences.getBoolean(SENTRY_ASKED, false) -> "denied"
+        else -> "prompt"
+    }
+
+    /** Main thread: runs [start] now when the camera may be used, after the permission dialog otherwise. */
+    private fun sentryStart(start: () -> Unit) {
+        if (!resumed || destroyed || isFinishing) return
+        if (sentryPermission() == "granted") { start(); return }
+        if (Build.VERSION.SDK_INT < 23) return
+        pendingSentry = start
+        panelPreferences.edit().putBoolean(SENTRY_ASKED, true).apply()
+        val wanted = mutableListOf(Manifest.permission.CAMERA)
+        // the armed notification is how the owner sees (and stops) the camera; ask once along with it
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+            wanted += Manifest.permission.POST_NOTIFICATIONS
+        requestPermissions(wanted.toTypedArray(), SENTRY_PERMISSION_REQUEST)
+    }
+
+    private fun showSentryCameraRefused() {
+        if (isFinishing || isDestroyed) return
+        val context = pairingContext()
+        // "don't ask again" (or a policy): only Android's settings can allow it now
+        val forGood = Build.VERSION.SDK_INT >= 23 && !shouldShowRequestPermissionRationale(Manifest.permission.CAMERA)
+        val message = context.getString(R.string.sentry_camera_denied) +
+            if (forGood) "\n\n" + context.getString(R.string.sentry_camera_settings) else ""
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(context.getString(R.string.sentry_camera_title))
+            .setMessage(message)
+            .setOnDismissListener { hideSystemUi() }
+        if (forGood) {
+            dialog.setPositiveButton(context.getString(R.string.sentry_open_settings)) { _, _ ->
+                try {
+                    startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, android.net.Uri.fromParts("package", packageName, null)))
+                } catch (_: android.content.ActivityNotFoundException) { }
+            }.setNegativeButton(context.getString(R.string.pair_negative), null)
+        } else dialog.setPositiveButton(context.getString(R.string.ok), null)
+        dialog.show().pairingButtons(context)
+    }
+
+    private fun sentryStatusJson(): String = JSONObject()
+        .put("running", SentryService.running)
+        .put("armed", SentryService.armed)
+        .put("permission", sentryPermission())
+        .put("cameraOk", SentryService.cameraOk)
+        .put("device", link.deviceId)
+        .put("error", SentryService.lastError ?: JSONObject.NULL)
+        .toString()
+
+    private fun pushSentryStatus() {
+        if (destroyed || !hasWeb) return
+        val js = "window.onSentryStatus && window.onSentryStatus(${JSONObject.quote(sentryStatusJson())})"
+        runOnUiThread { if (!destroyed) web.evaluateJavascript(js, null) }
     }
 
     private fun pushPhoneMedia(json: String) {
@@ -851,6 +931,7 @@ class MainActivity : Activity(), SensorEventListener {
         resumed = false
         link.searchesAutomatically = false
         PhoneMediaMonitor.onChange = null
+        SentryService.onChange = null
         dictation.cancel(0) // the microphone is never left open behind another app or a dark screen
         sensors?.unregisterListener(this)
         stream.stop()
@@ -1266,6 +1347,40 @@ class MainActivity : Activity(), SensorEventListener {
 
         @JavascriptInterface
         fun cancelListening(key: String, id: Int) { if (ok(key) && id > 0) dictation.cancel(id) }
+
+        /**
+         * Sentry: arms this phone's camera service, or hands an armed one new settings ([settingsJson]: the agent's
+         * /api/sentry/state, or {} for its defaults). Only while the panel is on screen; the first time, Android asks for
+         * the camera. False when the call was refused here (no key, bad settings).
+         */
+        @JavascriptInterface
+        fun sentryArm(key: String, settingsJson: String): Boolean {
+            if (!ok(key)) return false
+            val settings = SentrySettings.parse(settingsJson.ifBlank { "{}" }) ?: return false
+            runOnUiThread { sentryStart { SentryService.arm(this@MainActivity, settings) } }
+            return true
+        }
+
+        /** Sentry: disarms and stops the camera service. Needs no visible panel (stopping is always allowed). */
+        @JavascriptInterface
+        fun sentryDisarm(key: String): Boolean {
+            if (!ok(key)) return false
+            runOnUiThread { SentryService.disarm(SentryService.DISARMED_ON_PHONE) }
+            return true
+        }
+
+        /** Sentry: one photo for the computer ([requestId]: its snapshotRequest, or "" for a photo of the panel's own). */
+        @JavascriptInterface
+        fun sentrySnapshot(key: String, requestId: String): Boolean {
+            if (!ok(key)) return false
+            val id = if (requestId.isEmpty()) "" else SentryState.requestId(requestId) ?: return false
+            runOnUiThread { sentryStart { SentryService.snapshot(this@MainActivity, id) } }
+            return true
+        }
+
+        /** Sentry on this phone: {running, armed, permission: granted|denied|prompt, cameraOk, device, error}. */
+        @JavascriptInterface
+        fun sentryStatus(key: String): String = if (ok(key)) sentryStatusJson() else "{}"
     }
 
     companion object {
@@ -1274,6 +1389,8 @@ class MainActivity : Activity(), SensorEventListener {
         private const val STORAGE_MOVED = "storage-moved-to-http"
         private const val STORAGE_MOVE_FAILED = "storage-move-to-http-failed"
         private const val MOVED_KEYS = "phonebox-storage-move-done"
+        private const val SENTRY_ASKED = "sentry-camera-asked"
+        private const val SENTRY_PERMISSION_REQUEST = 4711
         private val NO_STORE = mapOf("Cache-Control" to "no-store")
         private const val PANEL_HEADER = "X-PhoneBox-Panel"
         private const val TIMEOUT_HEADER = "X-PhoneBox-Timeout"

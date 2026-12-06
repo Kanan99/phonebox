@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="sentry_channel">Sentry</string>
+    <string name="sentry_armed">PhoneBox Sentry が警戒中です</string>
+    <string name="sentry_armed_text">カメラが動きを見張り、写真をコンピューターに送ります。</string>
+    <string name="sentry_photo">PhoneBox Sentry が写真を撮っています</string>
+    <string name="sentry_disarm">警戒を解除</string>
+    <string name="sentry_camera_title">Sentry にはカメラが必要です</string>
+    <string name="sentry_camera_denied">カメラがないと、Sentry は動きに気づくことも写真を撮ることもできません。PhoneBox がカメラを使うのは Sentry の警戒中か、依頼された写真を撮るときだけで、写真はあなたのコンピューターにのみ送られます。</string>
+    <string name="sentry_camera_settings">Sentry を使うには、Android の設定で PhoneBox にカメラを許可してから（アプリ › PhoneBox › 権限）、もう一度お試しください。</string>
+    <string name="sentry_open_settings">設定を開く</string>
+</resources>

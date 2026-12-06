@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="sentry_channel">Sentry</string>
+    <string name="sentry_armed">Το PhoneBox Sentry είναι οπλισμένο</string>
+    <string name="sentry_armed_text">Η κάμερα παρακολουθεί για κίνηση και στέλνει φωτογραφίες στον υπολογιστή σας.</string>
+    <string name="sentry_photo">Το PhoneBox Sentry τραβά φωτογραφία</string>
+    <string name="sentry_disarm">Αφόπλιση</string>
+    <string name="sentry_camera_title">Το Sentry χρειάζεται την κάμερα</string>
+    <string name="sentry_camera_denied">Χωρίς την κάμερα, το Sentry δεν μπορεί να αντιληφθεί κίνηση ούτε να τραβήξει φωτογραφίες. Το PhoneBox τη χρησιμοποιεί μόνο όσο το Sentry είναι οπλισμένο ή τραβά μια φωτογραφία που ζητήσατε, και στέλνει τις φωτογραφίες μόνο στον υπολογιστή σας.</string>
+    <string name="sentry_camera_settings">Για να χρησιμοποιήσετε το Sentry, επιτρέψτε την κάμερα στο PhoneBox στις ρυθμίσεις του Android (Εφαρμογές › PhoneBox › Άδειες) και δοκιμάστε ξανά.</string>
+    <string name="sentry_open_settings">Άνοιγμα ρυθμίσεων</string>
+</resources>

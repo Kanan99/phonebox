@@ -1102,6 +1102,30 @@ html.beat-3 .sess.busy .st, html.beat-4 .sess.shell .st, html.beat-2 .sess.waiti
 .cam-note { position: absolute; top: 0; right: 0; bottom: 0; left: 0; display: flex; align-items: center; justify-content: center; text-align: center; padding: 12px; }
 .cam-note[hidden] { display: none; }
 .cam-cap { position: absolute; left: 8px; bottom: 6px; padding: 2px 8px; border-radius: 6px; background: rgba(0, 0, 0, .55); color: #fff; font-size: 12px; max-width: calc(100% - 16px); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* Sentry (widgets/sentry.js): the photo takes the room the buttons and the event list leave */
+.w-sentry { padding: 9px 12px; display: flex; flex-direction: column; gap: 6px; }
+.sn-name { font-weight: 400; letter-spacing: 0; text-transform: none; color: var(--dim); overflow: hidden; text-overflow: ellipsis; }
+.sn-state { margin-inline-start: auto; font-size: 10.5px; letter-spacing: 0; text-transform: none; padding: 1px 7px; border-radius: 6px; background: rgba(255, 255, 255, .07); color: var(--muted); }
+.sn-state.on { background: rgba(239, 68, 68, .2); color: #fca5a5; }
+.sn-state.off { color: var(--dim); }
+.sn-photo { position: relative; flex: 1 1 0; min-height: 40px; border-radius: 8px; overflow: hidden; background: #000; }
+.sn-img { position: absolute; top: 0; right: 0; bottom: 0; left: 0; width: 100%; height: 100%; object-fit: contain; }
+.sn-img[hidden], .sn-note[hidden], .sn-hint[hidden] { display: none; }
+.sn-note { position: absolute; top: 0; right: 0; bottom: 0; left: 0; display: flex; align-items: center; justify-content: center; text-align: center; padding: 8px; color: var(--muted); font-size: 12px; }
+.sn-hint { font-size: 11.5px; color: #fca5a5; }
+.sn-btns { display: flex; gap: 6px; }
+.sn-btn { flex: 1; font-size: 12.5px; font-weight: 600; padding: 6px 8px; border-radius: 9px; background: rgba(255, 255, 255, .08); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sn-btn:active { background: rgba(255, 255, 255, .18); }
+.sn-btn:disabled { opacity: .45; }
+.sn-arm[data-armed="1"] { background: rgba(239, 68, 68, .22); }
+.sn-events { flex: 0 1 auto; max-height: 40%; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; touch-action: pan-x pan-y; }
+.sn-ev { display: flex; gap: 8px; font-size: 11.5px; }
+.sn-ev-t { font-weight: 600; white-space: nowrap; }
+.sn-ev-v { flex: 1; min-width: 0; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sn-ev-a { color: var(--dim); white-space: nowrap; }
+.sn-motion .sn-ev-t, .sn-tamper .sn-ev-t { color: #fca5a5; }
+.sn-ev-none { font-size: 11.5px; color: var(--dim); }
+@container (max-height: 180px) { .w-sentry .sn-events { display: none; } }
 .pf-note { position: absolute; top: 0; right: 0; bottom: 0; left: 0; display: flex; align-items: center; justify-content: center; text-align: center; padding: 12px; }
 .html-frame { width: 100%; height: 100%; border: 0; display: block; background: transparent; }
 .w-batteries { padding: 9px 12px; display: flex; flex-direction: column; gap: 4px; }

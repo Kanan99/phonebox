@@ -345,8 +345,8 @@ class AgentLink(private val context: Context) {
     } catch (_: Exception) { false }
     private val appVersion = context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: ""
     // Identifies this phone to the agent (several phones can show different pages): a short hash of the app-scoped
-    // Android id, and the model name.
-    private val deviceId = MessageDigest.getInstance("SHA-256")
+    // Android id, and the model name. Sentry's widget names this phone by it (the agent binds it to the key at pairing).
+    internal val deviceId = MessageDigest.getInstance("SHA-256")
         .digest((Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID) ?: "unknown").toByteArray())
         .take(6).joinToString("") { "%02x".format(it) }
     private val deviceModel = "${Build.MANUFACTURER} ${Build.MODEL}".filter { it in ' '..'~' }.trim().take(40)

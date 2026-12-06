@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="sentry_channel">Sentry</string>
+    <string name="sentry_armed">O PhoneBox Sentry está ativado</string>
+    <string name="sentry_armed_text">A câmera observa movimentos e envia fotos para o seu computador.</string>
+    <string name="sentry_photo">O PhoneBox Sentry está tirando uma foto</string>
+    <string name="sentry_disarm">Desativar</string>
+    <string name="sentry_camera_title">O Sentry precisa da câmera</string>
+    <string name="sentry_camera_denied">Sem a câmera, o Sentry não consegue perceber movimentos nem tirar fotos. O PhoneBox só a usa enquanto o Sentry está ativado ou tirando uma foto que você pediu, e envia as fotos apenas para o seu computador.</string>
+    <string name="sentry_camera_settings">Para usar o Sentry, permita a câmera para o PhoneBox nas configurações do Android (Apps › PhoneBox › Permissões) e tente de novo.</string>
+    <string name="sentry_open_settings">Abrir configurações</string>
+</resources>

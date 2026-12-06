@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="sentry_channel">Sentry</string>
+    <string name="sentry_armed">PhoneBox Sentry 경계 중</string>
+    <string name="sentry_armed_text">카메라가 움직임을 감시하고 사진을 컴퓨터로 보냅니다.</string>
+    <string name="sentry_photo">PhoneBox Sentry가 사진을 찍는 중</string>
+    <string name="sentry_disarm">경계 해제</string>
+    <string name="sentry_camera_title">Sentry에는 카메라가 필요합니다</string>
+    <string name="sentry_camera_denied">카메라가 없으면 Sentry는 움직임을 알아채거나 사진을 찍을 수 없습니다. PhoneBox는 Sentry가 경계 중이거나 요청한 사진을 찍을 때만 카메라를 사용하며, 사진은 사용자의 컴퓨터로만 보냅니다.</string>
+    <string name="sentry_camera_settings">Sentry를 사용하려면 Android 설정(앱 › PhoneBox › 권한)에서 PhoneBox의 카메라를 허용한 다음 다시 시도하세요.</string>
+    <string name="sentry_open_settings">설정 열기</string>
+</resources>

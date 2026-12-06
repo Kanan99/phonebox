@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Sentry (the phone as a security camera): its notification and the camera permission dialog. -->
+<resources>
+    <string name="sentry_channel">Sentry</string>
+    <string name="sentry_armed">PhoneBox Sentry is armed</string>
+    <string name="sentry_armed_text">The camera watches for movement and sends photos to your computer.</string>
+    <string name="sentry_photo">PhoneBox Sentry is taking a photo</string>
+    <string name="sentry_disarm">Disarm</string>
+    <string name="sentry_camera_title">Sentry needs the camera</string>
+    <string name="sentry_camera_denied">Without the camera, Sentry cannot notice movement or take photos. PhoneBox uses it only while Sentry is armed or taking a photo you asked for, and sends the photos only to your computer.</string>
+    <string name="sentry_camera_settings">To use Sentry, allow the camera for PhoneBox in Android\'s settings (Apps › PhoneBox › Permissions), then try again.</string>
+    <string name="sentry_open_settings">Open settings</string>
+</resources>
