@@ -55,6 +55,10 @@
 - Security: CI checks the committed Gradle wrapper jar against Gradle's published checksums before any `./gradlew`
   runs (the debug build and the release APK job, which holds the signing key), and the wrapper now refuses a Gradle
   8.11.1 download whose SHA-256 does not match (`distributionSha256Sum`), in CI and in `scripts/install.sh` alike.
+- Security: the Camera widget no longer puts the camera's RTSP address, and with it its password, on ffmpeg's command
+  line, where any user of a Mac or Linux computer could read it (`ps`, `/proc`) while the camera played. ffmpeg reads it
+  on its standard input instead, and nothing is written to disk. With ffmpeg older than 5.0 (Ubuntu 22.04's, say)
+  ffmpeg picks TCP or UDP itself.
 
 ## 0.10.4 — 2026-11-30
 

@@ -171,21 +171,24 @@ public sealed class CameraFeedsTests : IDisposable
     {
         public bool HasEnded { get; set; }
         public string? LastError { get; set; }
+        public bool RejectedEntryOptions { get; set; }
         public bool Disposed;
         public void Dispose() => Disposed = true;
     }
 
-    private (CameraFeeds Feeds, List<(FakeRun Run, Action<byte[]> Frame, CameraSource Source)> Runs, Func<long, long> Advance) Make(
-        ConfigStore store, string? ffmpeg = "ffmpeg", Action? beforeClockRead = null)
+    private (CameraFeeds Feeds, List<(FakeRun Run, Action<byte[]> Frame, CameraSource Source, bool EntryOptions)> Runs, Func<long, long> Advance) Make(
+        ConfigStore store, string? ffmpeg = "ffmpeg", Action? beforeClockRead = null, ConcatSupport? concat = null)
     {
-        var runs = new List<(FakeRun, Action<byte[]>, CameraSource)>();
+        var runs = new List<(FakeRun, Action<byte[]>, CameraSource, bool)>();
         long now = 1_000_000;
-        var feeds = new CameraFeeds(store, NullLogger<CameraFeeds>.Instance, (_, source, onFrame) =>
+        // answered at once, so a request starts its camera right away
+        concat ??= new ConcatSupport(_ => "libavformat    60. 16.100 / 60. 16.100", () => now, work => work());
+        var feeds = new CameraFeeds(store, NullLogger<CameraFeeds>.Instance, (_, source, entryOptions, onFrame) =>
         {
             var r = new FakeRun();
-            runs.Add((r, onFrame, source));
+            lock (runs) runs.Add((r, onFrame, source, entryOptions));
             return r;
-        }, () => { beforeClockRead?.Invoke(); return now; }, () => ffmpeg, timer: false);
+        }, () => { beforeClockRead?.Invoke(); return now; }, () => ffmpeg, timer: false, concat);
         return (feeds, runs, ms => now += ms);
     }
 
@@ -231,7 +234,7 @@ public sealed class CameraFeedsTests : IDisposable
         using var _ = feeds;
         var first = feeds.Frame(null, "p/w");
         Assert.Equal((503, "starting"), (first.Status, first.State));
-        var (run, frame, source) = Assert.Single(runs);
+        var (run, frame, source, _) = Assert.Single(runs);
         Assert.Equal(Url, source.Url);
         frame(Jpeg(1));
         frame(Jpeg(2));
@@ -378,5 +381,49 @@ public sealed class CameraFeedsTests : IDisposable
     {
         Assert.True(Lan.AllowedOverLan(new PathString("/api/camera")));
         Assert.False(Lan.AllowedOverLan(new PathString("/api/camera/sources")));
+    }
+
+    [Fact]
+    public void FfmpegsVersionIsAskedOutsideTheLockAndTheCameraStartsOnceItIsKnown()
+    {
+        var release = new ManualResetEventSlim();
+        var asked = 0;
+        var concat = new ConcatSupport(_ =>
+        {
+            Interlocked.Increment(ref asked);
+            release.Wait(TimeSpan.FromSeconds(10));
+            return "libavformat    58. 76.100 / 58. 76.100";
+        }, () => 0);
+        var (feeds, runs, _) = Make(Store(), concat: concat);
+        using var _ = feeds;
+        try
+        {
+            // while ffmpeg is being asked, requests still answer (they would wait on the lock if the question held it)
+            var first = Task.Run(() => feeds.Frame(null, "p/w"));
+            Assert.True(first.Wait(TimeSpan.FromSeconds(5)));
+            Assert.Equal("starting", first.Result.State);
+            Assert.True(Task.Run(() => feeds.Frame(null, "p/w")).Wait(TimeSpan.FromSeconds(5)));
+            Assert.Empty(runs);
+        }
+        finally { release.Set(); }
+        for (var i = 0; i < 200 && runs.Count == 0; i++) { feeds.Frame(null, "p/w"); Thread.Sleep(25); }
+        Assert.False(Assert.Single(runs).EntryOptions); // ffmpeg 4.4: the playlist without options
+        Assert.Equal(1, asked);                         // asked once, not once per request
+    }
+
+    [Fact]
+    public void AnFfmpegThatRejectsTheOptionsGetsAPlaylistWithoutThemNextTime()
+    {
+        var (feeds, runs, advance) = Make(Store());
+        using var _ = feeds;
+        feeds.Frame(null, "p/w");
+        Assert.True(runs[0].EntryOptions);
+        runs[0].Run.RejectedEntryOptions = true;
+        runs[0].Run.LastError = "Error opening input files: Invalid data found when processing input";
+        runs[0].Run.HasEnded = true;
+        advance(1000); feeds.Tick();
+        advance(2500); feeds.Tick();
+        Assert.Equal(2, runs.Count);
+        Assert.False(runs[1].EntryOptions);
     }
 }

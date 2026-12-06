@@ -116,7 +116,9 @@ in the widget. The agent pulls the stream with [ffmpeg](https://ffmpeg.org), whi
 Gyan.FFmpeg` on Windows, `brew install ffmpeg` on macOS, your distribution's `ffmpeg` package on Linux. Restart
 PhoneBox afterwards so it finds ffmpeg in PATH, or enter ffmpeg's full path in the same card. A camera runs only while
 a Camera widget for it is on the phone's screen, at 5 frames a second by default; pick 1 to 10 next to the camera (smoother costs more CPU on the PC and more data to the phone), and expect a short delay. Choose
-**UDP** for a camera that doesn't stream over TCP. At most 4 cameras play at the same time.
+**UDP** for a camera that doesn't stream over TCP. At most 4 cameras play at the same time. The address, password
+included, goes to ffmpeg on its standard input, never on its command line, so other users of the
+computer can't see it in the process list; with ffmpeg older than 5.0 the TCP/UDP choice is left to ffmpeg.
 
 **News feeds** displays headlines from your RSS and Atom feeds. Configure feeds in **Settings › General › News feeds** individually or use **Import feeds (OPML / bulk)** to load feeds from an OPML export file (from Feedly, Inoreader, NetNewsWire, etc.) or paste text lines in `Category | Name | URL` (or `Name | URL`) format. Feeds can be organized into categories, and individual News feeds widgets can filter headlines by category using the **Only this category** option, or by feed name using **Only this feed**. With **Open articles on the PC** enabled, tapping a headline opens it in your computer's default browser.
 
