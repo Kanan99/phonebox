@@ -6,13 +6,18 @@ import { every } from './helpers.js';
 // One phone used as a security camera (docs/SENTRY.md): armed or not, its latest photo and its last events, with Arm /
 // Disarm and Take photo. Everything shown comes from the agent (/api/sentry/*), so the widget looks the same on any phone
 // or in a browser. On the phone it is about (option "device" empty: this phone) the buttons also start and stop the
-// camera service through the app, which Android 14 allows only while the panel is on screen. The photo is fetched with
-// the panel's headers and shown from a blob URL, never an <img src> pointing at the agent.
+// camera service through the app, which Android 14 allows only while the panel is on screen. On a phone showing another
+// phone the widget only views it: the computer takes commands from a phone for that phone itself only, so the buttons
+// are left out there. The photo is fetched with the panel's headers and shown from a blob URL, never an <img src>
+// pointing at the agent.
 
 const eventName = (type) => ({
   armed: tp('Armed'), disarmed: tp('Disarmed'), motion: tp('Motion'), tamper: tp('Moved'), light: tp('Light'),
-  proximity: tp('Proximity'), battery: tp('Battery'), error: tp('Problem'),
+  proximity: tp('Proximity'), battery: tp('Battery'), error: tp('Problem'), snapshot: tp('Photo'),
 })[type] || String(type || '');
+
+// a stored photo's reason, as the agent logs it with the photo (its "snapshot" entry)
+const photoReason = (reason) => ({ motion: tp('Motion'), tamper: tp('Moved'), request: tp('Requested') })[reason] || '';
 
 function eventValue(e) {
   const v = Number(e.value);
@@ -23,6 +28,7 @@ function eventValue(e) {
     case 'battery': return has ? `${Math.round(v)} %` : '';
     case 'proximity': return has ? (v ? tp('Near') : tp('Far')) : '';
     case 'error': return typeof e.detail === 'string' ? e.detail : '';
+    case 'snapshot': return photoReason(e.detail);
     default: return '';
   }
 }
@@ -42,12 +48,13 @@ W.sentry = {
     const shotBtn = h('button', 'sn-btn', tp('Take photo'));
     const hint = h('div', 'sn-hint');
     const list = h('div', 'sn-events');
+    const btns = h('div', 'sn-btns', armBtn, shotBtn);
     const showEvents = o.showEvents !== false;
     box.append(
       h('div', 'w-title', en('Sentry'), name, state),
       h('div', 'sn-photo', img, note),
       hint,
-      h('div', 'sn-btns', armBtn, shotBtn),
+      btns,
     );
     if (showEvents) box.append(list);
 
@@ -58,6 +65,8 @@ W.sentry = {
     // the option names a phone by its id; empty (or "this") is the phone this panel runs on
     const chosen = () => (o.device && o.device !== 'this' ? String(o.device) : '');
     const isThis = () => { const m = mine(); return !!m?.device && m.device === want; };
+    // on a phone, another phone's widget: the computer refuses its commands (a phone commands only itself)
+    const viewOnly = () => !!mine()?.device && !!want && !isThis();
     const say = (text) => { note.textContent = text || ''; note.hidden = !text; };
     const clearPhoto = () => {
       img.removeAttribute('src');
@@ -69,16 +78,21 @@ W.sentry = {
     function render() {
       const m = mine();
       const here = isThis();
-      const offline = !!entry && !here && Number(entry.lastSeen) > 0 && agentClock() - Number(entry.lastSeen) > 60_000;
-      const armed = here && m ? (m.armed || entry?.armed === true) : entry?.armed === true;
+      // the agent judges it by any request from the phone, its panel's included (see SentryService.Status)
+      const offline = !!entry && !here && entry.online === false;
+      // this phone shows what its camera really does: the computer may say armed while the camera could not start
+      const armed = here && m ? !!m.armed : entry?.armed === true;
+      const watching = viewOnly();
       name.textContent = entry?.name || entry?.model || '';
       state.textContent = !want ? '' : offline ? tp('Offline') : armed ? tp('Armed') : tp('Disarmed');
       state.className = 'sn-state' + (offline ? ' off' : armed ? ' on' : '');
       armBtn.textContent = armed ? tp('Disarm') : tp('Arm');
       armBtn.dataset.armed = armed ? '1' : '';
-      armBtn.disabled = shotBtn.disabled = busy || !want;
+      armBtn.disabled = shotBtn.disabled = busy || !want || watching;
+      btns.hidden = watching;
       let why = '';
-      if (here && m.permission === 'denied') why = tp('Allow the camera for PhoneBox in Android’s settings to use Sentry here');
+      if (watching) why = tp('Only that phone or the computer can arm it or take a photo');
+      else if (here && m.permission === 'denied') why = tp('Allow the camera for PhoneBox in Android’s settings to use Sentry here');
       else if (here && m.running && m.cameraOk === false) why = tp('The camera is not available');
       hint.textContent = why;
       hint.hidden = !why;
@@ -149,7 +163,7 @@ W.sentry = {
 
     /** POST to the agent for the chosen phone, then [after] on this phone itself; false when it did not go through. */
     async function act(path, after) {
-      if (busy || !want) return false;
+      if (busy || !want || viewOnly()) return false;
       busy = true;
       haptic();
       render();
@@ -158,7 +172,9 @@ W.sentry = {
         if (isThis() && bridge?.sentryStatus) await after();
         return true;
       } catch (e) {
-        toast(e?.status ? tp('The computer refused. Is Sentry on in its settings?') : tp('Agent not reachable'), 'err');
+        // a 403 says why (Sentry off, or a phone commanding another): the agent's words, untranslated, beat a guess
+        const why = e?.status === 403 && typeof e.error === 'string' && e.error && e.error !== 'off' ? e.error : '';
+        toast(why || (e?.status ? tp('The computer refused. Is Sentry on in its settings?') : tp('Agent not reachable')), 'err');
         return false;
       } finally {
         busy = false;

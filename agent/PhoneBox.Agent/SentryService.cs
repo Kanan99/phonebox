@@ -51,13 +51,32 @@ public sealed partial class SentryService
     /// <summary>Phones the agent keeps Sentry data for; more than any household runs (Settings can forget one).</summary>
     public const int MaxDevices = 32;
     public const int EventsPerMinute = 60;
+    /// <summary>
+    /// Light, proximity and battery readings have a share of their own, so a flapping sensor cannot use up the one that
+    /// motion, tamper and arming need. The app sends at most about 14 a minute (light and battery once a minute,
+    /// proximity once in 5 seconds).
+    /// </summary>
+    public const int SensorsPerMinute = 30;
     public const int SnapshotsPerMinute = 20;
-    /// <summary>A phone that neither polled nor sent anything for this long counts as offline (MQTT state, status).</summary>
+    /// <summary>A phone that sent no request for this long (Sentry's own, or its panel's) counts as offline (MQTT state, status).</summary>
     internal const long OfflineAfterMs = 60_000;
     /// <summary>A photo request the phone did not answer is dropped after this long, so a phone that comes back later does not take a stale one.</summary>
     internal const long SnapshotRequestMs = 120_000;
     /// <summary>How long a motion or tamper alert keeps a rule's condition true (rules check once a second, see <see cref="RuleEngine"/>).</summary>
     internal const long RuleHoldMs = 15_000;
+    /// <summary>
+    /// How far the phone's clock (an event's <c>at</c>) is believed: up to a minute ahead of ours and a day behind, which
+    /// covers a computer that was off overnight while the phone queued. Outside that the agent's own clock counts.
+    /// </summary>
+    internal const long PhoneAheadMs = 60_000, PhoneBehindMs = 24 * 3600_000L;
+    /// <summary>The two clocks and the phone's own timers differ a little: a cooldown is met this much early.</summary>
+    internal const long CooldownSlackMs = 1_000;
+    /// <summary>
+    /// A phone's armed or disarmed report counts against a later command only when it is older than the command by more
+    /// than this: a report that follows a command at once (the camera could not start) is about that command, even if
+    /// the phone's clock is a few seconds behind ours.
+    /// </summary>
+    internal const long ReportSlackMs = 10_000;
     private const string StateFile = "state.json";
     private const UnixFileMode PrivateDir = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
 
@@ -75,9 +94,13 @@ public sealed partial class SentryService
         public readonly List<(string File, long At, string Reason)> Snapshots = []; // oldest first
         public string? SnapshotRequest;
         public long SnapshotRequestAt;
+        // the agent's clock (rules hold by it) and the phone's (the cooldown runs on it, so queued alerts are not lost)
         public long LastMotion = long.MinValue / 2, LastTamper = long.MinValue / 2;
+        public long LastMotionAt = long.MinValue / 2, LastTamperAt = long.MinValue / 2;
+        /// <summary>When an arm or disarm command was last given for this phone (agent clock); a stale report of the phone's does not undo it.</summary>
+        public long CommandAt = long.MinValue / 2;
         public long WindowStart;
-        public int EventsInWindow, SnapshotsInWindow;
+        public int EventsInWindow, SensorsInWindow, SnapshotsInWindow;
     }
 
     /// <summary>The file a phone's state and log are kept in.</summary>
@@ -107,6 +130,7 @@ public sealed partial class SentryService
     private readonly ILogger _log;
     private readonly Func<long> _now;
     private readonly Func<DateTime> _localNow;
+    private readonly Func<string, long>? _lastRequest;
     private readonly string _root;
     private readonly Lock _lock = new();
     private readonly Dictionary<string, Device> _devices = new(StringComparer.Ordinal);
@@ -116,19 +140,27 @@ public sealed partial class SentryService
     internal event Action<SentryEvent>? EventRecorded;
     /// <summary>Raised (outside the lock) for every photo stored.</summary>
     internal event Action<SentrySnapshot>? SnapshotStored;
+    /// <summary>Raised (outside the lock) when a phone is forgotten, so its retained MQTT topics can be emptied.</summary>
+    internal event Action<string>? Forgotten;
 
-    public SentryService(ConfigStore config, PushStore push, ILogger<SentryService> log) : this(config, push, log, null, null, null) { }
+    // any request of a phone's over USB or Wi-Fi shows it is there, not only Sentry's own: a disarmed phone's service
+    // does not poll, and its panel's requests are what is left to see it by
+    public SentryService(ConfigStore config, PushStore push, ILogger<SentryService> log)
+        : this(config, push, log, null, null, null, PhoneRegistry.LastRequest) { }
 
     /// <param name="root">The sentry folder (default: next to the settings file).</param>
     /// <param name="nowMs">The clock (unix ms); tests move it.</param>
     /// <param name="localNow">This computer's local time, for the night window.</param>
-    internal SentryService(ConfigStore config, PushStore? push, ILogger log, string? root, Func<long>? nowMs, Func<DateTime>? localNow)
+    /// <param name="lastRequest">When a phone (by its device id) last sent any request (unix ms, 0 for never); null: only Sentry's own count.</param>
+    internal SentryService(ConfigStore config, PushStore? push, ILogger log, string? root, Func<long>? nowMs, Func<DateTime>? localNow,
+        Func<string, long>? lastRequest = null)
     {
         _config = config;
         _push = push;
         _log = log;
         _now = nowMs ?? (() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
         _localNow = localNow ?? (() => DateTime.Now);
+        _lastRequest = lastRequest;
         _root = root ?? Path.Combine(config.DataDir, FolderName);
         Load();
     }
@@ -280,13 +312,70 @@ public sealed partial class SentryService
         return _devices[id] = new Device(id, Path.Combine(_root, FolderOf(id)));
     }
 
-    // under _lock: false once the phone has used up its share of this minute
-    private static bool AllowLocked(Device d, long now, bool snapshot)
+    private enum Share { Events, Sensors, Snapshots }
+
+    // under _lock: false once the phone has used up this share of this minute
+    private static bool AllowLocked(Device d, long now, Share share)
     {
-        if (now - d.WindowStart >= 60_000 || now < d.WindowStart) { d.WindowStart = now; d.EventsInWindow = 0; d.SnapshotsInWindow = 0; }
-        if (snapshot) return ++d.SnapshotsInWindow <= SnapshotsPerMinute;
-        return ++d.EventsInWindow <= EventsPerMinute;
+        if (now - d.WindowStart >= 60_000 || now < d.WindowStart) { d.WindowStart = now; d.EventsInWindow = 0; d.SensorsInWindow = 0; d.SnapshotsInWindow = 0; }
+        return share switch
+        {
+            Share.Snapshots => ++d.SnapshotsInWindow <= SnapshotsPerMinute,
+            Share.Sensors => ++d.SensorsInWindow <= SensorsPerMinute,
+            _ => ++d.EventsInWindow <= EventsPerMinute,
+        };
     }
+
+    /// <summary>
+    /// The time an event happened: the phone's <paramref name="at"/> while it is believable (see <see cref="PhoneAheadMs"/>),
+    /// else <paramref name="now"/>. A phone that queued while the computer was away sends its alerts in a burst; judged
+    /// by when they arrive, all but the first would fall within the cooldown.
+    /// </summary>
+    internal static long EventTime(long at, long now) => at <= now + PhoneAheadMs && at >= now - PhoneBehindMs ? at : now;
+
+    // the cooldown on the phone's clock; when that went back (the phone's clock was set, or the events came out of
+    // order) the agent's clock decides instead, so a clock change cannot silence alerts for as long as it stepped back
+    private static bool CooledDown(long at, long lastAt, long now, long last, long cooldown) =>
+        at >= lastAt ? at - lastAt >= cooldown - CooldownSlackMs : now - last >= cooldown;
+
+    // under _lock: the oldest events and photos beyond the limits go (also after the limits were lowered)
+    private bool TrimLocked(Device d, SentryConfig cfg)
+    {
+        var trimmed = false;
+        if (d.Events.Count > cfg.KeepEvents)
+        {
+            d.Events.RemoveRange(0, d.Events.Count - cfg.KeepEvents);
+            d.LastEvent = d.Events.LastOrDefault();
+            trimmed = true;
+        }
+        if (d.Snapshots.Count > cfg.KeepSnapshots)
+        {
+            TrimSnapshotsLocked(d, cfg.KeepSnapshots);
+            trimmed = true;
+        }
+        return trimmed;
+    }
+
+    // under _lock: every phone within the limits the settings give now
+    private void ApplyLimitsLocked(SentryConfig cfg)
+    {
+        foreach (var d in _devices.Values)
+            if (TrimLocked(d, cfg)) SaveLocked(d);
+    }
+
+    /// <summary>
+    /// Brings every phone within Events kept and Photos kept: called when the settings are saved, and before anything
+    /// is read, so a lowered limit (also one edited by hand in the file) takes effect at once instead of at the phone's
+    /// next event or photo.
+    /// </summary>
+    public void ApplyLimits()
+    {
+        var cfg = _config.Get().Sentry;
+        lock (_lock) ApplyLimitsLocked(cfg);
+    }
+
+    /// <summary>The last time the agent heard anything from the phone: Sentry's own requests, or any other of its requests.</summary>
+    private long SeenLocked(Device d) => Math.Max(d.LastSeen, _lastRequest?.Invoke(d.Id) ?? 0);
 
     private static void ExpireRequestLocked(Device d, long now)
     {
@@ -335,8 +424,9 @@ public sealed partial class SentryService
 
     /// <summary>
     /// An event the phone sent (already parsed and checked by the endpoint). Motion and tamper count only while the
-    /// phone is armed and not within the cooldown of the previous one; tamper only while tamper alerts are on. Sensor
-    /// readings update the phone's values without entering the log.
+    /// phone is armed and not within the cooldown of the previous one (by the phone's clock, see <see cref="EventTime"/>);
+    /// tamper only while tamper alerts are on. Armed and disarmed are believed unless older than the last command.
+    /// Sensor readings update the phone's values without entering the log.
     /// </summary>
     internal SentryResult Record(string device, string? model, string type, long at, double? value, string? detail)
     {
@@ -367,24 +457,30 @@ public sealed partial class SentryService
             if (GetOrCreateLocked(device) is not { } d) return SentryResult.Full;
             d.LastSeen = now;
             d.Model = PhoneKeys.CleanModel(model) ?? d.Model;
-            if (!AllowLocked(d, now, snapshot: false)) return SentryResult.TooMany;
+            if (!AllowLocked(d, now, SensorTypes.Contains(type) ? Share.Sensors : Share.Events)) return SentryResult.TooMany;
             var cooldown = cfg.CooldownSec * 1000L;
+            var when = EventTime(at, now);
             switch (type)
             {
                 case "motion":
-                    if (!d.Armed || now - d.LastMotion < cooldown) return SentryResult.Ignored;
+                    if (!d.Armed || !CooledDown(when, d.LastMotionAt, now, d.LastMotion, cooldown)) return SentryResult.Ignored;
                     d.LastMotion = now;
+                    d.LastMotionAt = when;
                     alert = true;
                     break;
                 case "tamper":
-                    if (!cfg.TamperAlert || !d.Armed || now - d.LastTamper < cooldown) return SentryResult.Ignored;
+                    if (!cfg.TamperAlert || !d.Armed || !CooledDown(when, d.LastTamperAt, now, d.LastTamper, cooldown)) return SentryResult.Ignored;
                     d.LastTamper = now;
+                    d.LastTamperAt = when;
                     alert = true;
                     break;
                 case "armed":
                 case "disarmed":
-                    // the phone armed or disarmed itself (its own widget, or it could not start its camera): its word
-                    // wins, so the agent shows what the phone really does
+                    // the phone armed or disarmed itself (its own widget or notification, or it could not start its
+                    // camera): its word wins, so the agent shows what the phone really does. Unless it is older than the
+                    // last command: a disarm made on the phone while the computer was out of reach arrives late, and
+                    // undoes an arm sent before it, but not one sent after it.
+                    if (when < d.CommandAt - ReportSlackMs) return SentryResult.Ignored;
                     armedChanged = d.Armed != (type == "armed");
                     d.Armed = type == "armed";
                     break;
@@ -455,7 +551,7 @@ public sealed partial class SentryService
             if (GetOrCreateLocked(device) is not { } d) return SentryResult.Full;
             d.LastSeen = now;
             d.Model = PhoneKeys.CleanModel(model) ?? d.Model;
-            if (!AllowLocked(d, now, snapshot: true)) return SentryResult.TooMany;
+            if (!AllowLocked(d, now, Share.Snapshots)) return SentryResult.TooMany;
             if (!RootReady() || !EnsurePrivateDir(d.Folder)) return SentryResult.Failed;
             // the name is the agent's clock and one of three fixed words: nothing the request sent
             var at = Math.Max(now, d.Snapshots.Count > 0 ? d.Snapshots[^1].At + 1 : 0);
@@ -529,6 +625,8 @@ public sealed partial class SentryService
                     d.SnapshotRequest = Convert.ToHexString(RandomNumberGenerator.GetBytes(6)).ToLowerInvariant();
                     d.SnapshotRequestAt = now;
                 }
+                // the phone's own reports older than this do not undo it (see Record), also when it changed nothing here
+                if (action != TakeSnapshot) d.CommandAt = now;
                 if (before == (d.Armed, d.SnapshotRequest)) continue;
                 if (before.Armed != d.Armed) SaveLocked(d);
                 changed.Add((d.Id, d.Armed, d.SnapshotRequest, NameOf(all, d.Id, d.Model)));
@@ -565,6 +663,7 @@ public sealed partial class SentryService
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { _log.LogWarning("sentry: could not delete a phone's folder: {Message}", ex.Message); }
         }
         _log.LogInformation("sentry: a phone's log and photos were deleted");
+        Forgotten?.Invoke(device);
         return true;
     }
 
@@ -576,25 +675,31 @@ public sealed partial class SentryService
         var all = _config.Get();
         var now = _now();
         lock (_lock)
+        {
+            ApplyLimitsLocked(all.Sentry);
             return _devices.Values.OrderBy(d => d.Id, StringComparer.Ordinal).Select(d =>
             {
                 ExpireRequestLocked(d, now);
+                var seen = SeenLocked(d);
                 return (object)new
                 {
                     device = d.Id, name = NameOf(all, d.Id, d.Model), model = d.Model, armed = all.Sentry.Enabled && d.Armed,
-                    online = now - d.LastSeen < OfflineAfterMs, lastSeen = d.LastSeen > 0 ? d.LastSeen : (long?)null, lastEvent = d.LastEvent,
+                    online = now - seen < OfflineAfterMs, lastSeen = seen > 0 ? seen : (long?)null, lastEvent = d.LastEvent,
                     battery = d.Battery, light = d.Light, proximity = d.Proximity, snapshotCount = d.Snapshots.Count,
                     latestSnapshotAt = d.Snapshots.Count > 0 ? d.Snapshots[^1].At : (long?)null, snapshotRequest = d.SnapshotRequest,
                 };
             }).ToList();
+        }
     }
 
     /// <summary>A phone's log (all phones' with <paramref name="device"/> null), newest first.</summary>
     public IReadOnlyList<SentryEvent> Events(string? device, int limit)
     {
         limit = Math.Clamp(limit, 1, 1000);
+        var cfg = _config.Get().Sentry;
         lock (_lock)
         {
+            ApplyLimitsLocked(cfg);
             IEnumerable<Device> from = device is null ? _devices.Values : _devices.TryGetValue(device, out var d) ? [d] : [];
             // each log reversed first: the sort is stable, so events of the same millisecond keep their order, newest first
             return from.SelectMany(x => Enumerable.Reverse(x.Events)).OrderByDescending(e => e.ReceivedAt).Take(limit).ToList();
@@ -606,8 +711,10 @@ public sealed partial class SentryService
     {
         if (n < 0) return null;
         (string Device, string Folder, string File, long At, string Reason) pick;
+        var cfg = _config.Get().Sentry;
         lock (_lock)
         {
+            ApplyLimitsLocked(cfg);
             IEnumerable<Device> from = device is null ? _devices.Values : _devices.TryGetValue(device, out var d) ? [d] : [];
             var list = from.SelectMany(x => x.Snapshots.Select(s => (x.Id, x.Folder, s.File, s.At, s.Reason))).OrderByDescending(s => s.At).ToList();
             if (n >= list.Count) return null;
@@ -647,7 +754,7 @@ public sealed partial class SentryService
         var now = _now();
         lock (_lock)
             return _devices.Values.Select(d => new SentryMqttView(d.Id,
-                now - d.LastSeen >= OfflineAfterMs ? "offline" : d.Armed ? "armed" : "disarmed", d.SensorsVersion,
+                now - SeenLocked(d) >= OfflineAfterMs ? "offline" : d.Armed ? "armed" : "disarmed", d.SensorsVersion,
                 new { battery = d.Battery, light = d.Light, proximity = d.Proximity, at = d.SensorsAt > 0 ? d.SensorsAt : (long?)null })).ToList();
     }
 }

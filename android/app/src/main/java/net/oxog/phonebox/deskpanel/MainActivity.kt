@@ -54,6 +54,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.Locale
 
 /**
@@ -850,6 +851,13 @@ class MainActivity : Activity(), SensorEventListener {
             val i = permissions.indexOf(Manifest.permission.CAMERA)
             // granted: onResume (which follows the dialog) starts what was asked for; refused: say why it matters
             if (i < 0 || grantResults.getOrNull(i) != PackageManager.PERMISSION_GRANTED) {
+                // the widget asked the computer first: it must not go on showing this phone as armed (or waiting for a
+                // photo) with no camera behind it
+                if (pendingSentry != null) {
+                    if (pendingSentryArm) SentryService.noteDisarmed(this, "camera permission refused")
+                    else SentryService.noteError("camera permission refused")
+                    sentryFlush()
+                }
                 pendingSentry = null
                 showSentryCameraRefused()
             }
@@ -865,6 +873,11 @@ class MainActivity : Activity(), SensorEventListener {
     // pendingSentry until the dialog has closed and the panel is resumed again.
 
     private var pendingSentry: (() -> Unit)? = null
+    /** Whether [pendingSentry] arms (else it takes a photo): a refusal is reported to the computer as a disarm then. */
+    private var pendingSentryArm = false
+    /** Sends what Sentry has waiting for the computer when the service is not there to (see [sentryFlush]). */
+    private val sentryNet = Executors.newSingleThreadExecutor()
+    private val sentryFlushing = AtomicBoolean(false)
 
     private fun sentryPermission(): String = when {
         Build.VERSION.SDK_INT < 23 || checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED -> "granted"
@@ -873,11 +886,12 @@ class MainActivity : Activity(), SensorEventListener {
     }
 
     /** Main thread: runs [start] now when the camera may be used, after the permission dialog otherwise. */
-    private fun sentryStart(start: () -> Unit) {
+    private fun sentryStart(arming: Boolean, start: () -> Unit) {
         if (!resumed || destroyed || isFinishing) return
         if (sentryPermission() == "granted") { start(); return }
         if (Build.VERSION.SDK_INT < 23) return
         pendingSentry = start
+        pendingSentryArm = arming
         panelPreferences.edit().putBoolean(SENTRY_ASKED, true).apply()
         val wanted = mutableListOf(Manifest.permission.CAMERA)
         // the armed notification is how the owner sees (and stops) the camera; ask once along with it
@@ -907,9 +921,26 @@ class MainActivity : Activity(), SensorEventListener {
         dialog.show().pairingButtons(context)
     }
 
+    /**
+     * Sends what Sentry keeps for the computer over the panel's own link: above all a disarm made on this phone while the
+     * computer was out of reach, which the stopped service could not deliver. Without it the panel's next look at the
+     * computer's state would arm the camera again. The panel hears the outcome (pendingDisarm in the status) and
+     * follows the computer's state once the disarm went.
+     */
+    private fun sentryFlush() {
+        if (destroyed || !sentryFlushing.compareAndSet(false, true)) return
+        try {
+            sentryNet.execute {
+                try { SentryService.flush(applicationContext, link) } finally { sentryFlushing.set(false) }
+                runOnUiThread { pushSentryStatus() }
+            }
+        } catch (_: RejectedExecutionException) { sentryFlushing.set(false) }
+    }
+
     private fun sentryStatusJson(): String = JSONObject()
         .put("running", SentryService.running)
         .put("armed", SentryService.armed)
+        .put("pendingDisarm", SentryService.disarmWaiting(this))
         .put("permission", sentryPermission())
         .put("cameraOk", SentryService.cameraOk)
         .put("device", link.deviceId)
@@ -953,6 +984,7 @@ class MainActivity : Activity(), SensorEventListener {
         standbyUsbReceiver?.let { runCatching { unregisterReceiver(it) } }
         standbyScreenReceiver?.let { runCatching { unregisterReceiver(it) } }
         standbyProbes.shutdownNow()
+        sentryNet.shutdownNow()
         dictation.cancel(0)
         sensors?.unregisterListener(this)
         stream.stop()
@@ -1357,7 +1389,12 @@ class MainActivity : Activity(), SensorEventListener {
         fun sentryArm(key: String, settingsJson: String): Boolean {
             if (!ok(key)) return false
             val settings = SentrySettings.parse(settingsJson.ifBlank { "{}" }) ?: return false
-            runOnUiThread { sentryStart { SentryService.arm(this@MainActivity, settings) } }
+            runOnUiThread {
+                // a disarm made here that the computer has not heard of goes first, instead of being undone; the panel
+                // looks at the computer's state again once it went (sentrySync)
+                if (SentryService.disarmWaiting(this@MainActivity)) { this@MainActivity.sentryFlush(); return@runOnUiThread }
+                sentryStart(arming = true) { if (!SentryService.arm(this@MainActivity, settings)) this@MainActivity.sentryFlush() }
+            }
             return true
         }
 
@@ -1374,11 +1411,19 @@ class MainActivity : Activity(), SensorEventListener {
         fun sentrySnapshot(key: String, requestId: String): Boolean {
             if (!ok(key)) return false
             val id = if (requestId.isEmpty()) "" else SentryState.requestId(requestId) ?: return false
-            runOnUiThread { sentryStart { SentryService.snapshot(this@MainActivity, id) } }
+            runOnUiThread { sentryStart(arming = false) { if (!SentryService.snapshot(this@MainActivity, id)) this@MainActivity.sentryFlush() } }
             return true
         }
 
-        /** Sentry on this phone: {running, armed, permission: granted|denied|prompt, cameraOk, device, error}. */
+        /** Sentry: sends what waits for the computer now (a disarm made on this phone first); the outcome comes as a status. */
+        @JavascriptInterface
+        fun sentryFlush(key: String): Boolean {
+            if (!ok(key)) return false
+            runOnUiThread { this@MainActivity.sentryFlush() }
+            return true
+        }
+
+        /** Sentry on this phone: {running, armed, pendingDisarm, permission: granted|denied|prompt, cameraOk, device, error}. */
         @JavascriptInterface
         fun sentryStatus(key: String): String = if (ok(key)) sentryStatusJson() else "{}"
     }

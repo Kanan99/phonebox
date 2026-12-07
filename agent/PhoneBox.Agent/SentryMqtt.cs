@@ -18,6 +18,14 @@ namespace PhoneBox.Agent;
 /// </list>
 /// What goes out while the broker is unreachable is dropped, apart from the state and the sensors, which are sent again
 /// (retained) with every new connection.
+/// <para>
+/// A retained message stays on the broker until it is replaced or emptied, so what Sentry retained is taken back (an
+/// empty retained message) when it should no longer be there: the photo when "Retain the latest photo" is turned off;
+/// the state, the sensors and the photo of a phone that is forgotten; all of them when publishing (or Sentry) is turned
+/// off, and under the old prefix when the prefix changes. A change made while the broker is out of reach is caught up
+/// with on the next connection. What this agent cannot know of (a change made while it was not running, another broker)
+/// stays until it is cleared on the broker.
+/// </para>
 /// </summary>
 public sealed class SentryMqtt(ConfigStore config, SentryService sentry, MqttConnection mqtt, ILogger<SentryMqtt> log) : BackgroundService
 {
@@ -38,6 +46,13 @@ public sealed class SentryMqtt(ConfigStore config, SentryService sentry, MqttCon
     private readonly Dictionary<string, (long Version, long At)> _sensorsSent = new(StringComparer.Ordinal);
     private long _generation = -1;
     private Func<long> _now = () => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+    /// <summary>The settings of the last pass (null before the first): a change from them may leave retained messages to take back.</summary>
+    private (bool Publishing, string Prefix, bool RetainSnapshot)? _last;
+    /// <summary>Retained topics to empty on the broker, as soon as it is reachable.</summary>
+    private readonly HashSet<string> _clear = new(StringComparer.Ordinal);
+    /// <summary>Bounds what waits to be emptied (32 phones, 3 topics each, a few prefix changes).</summary>
+    private const int MaxClear = 1000;
+    private readonly System.Collections.Concurrent.ConcurrentQueue<string> _forgotten = new();
 
     /// <summary>For tests: the clock the sensor throttle reads.</summary>
     internal Func<long> Clock { set => _now = value; }
@@ -84,10 +99,55 @@ public sealed class SentryMqtt(ConfigStore config, SentryService sentry, MqttCon
         if (Publishing(config.Get())) _queue.Writer.TryWrite((s.Device, Snapshot, s.Jpeg));
     }
 
+    private void OnForgotten(string device) => _forgotten.Enqueue(device);
+
+    private void Clear(string prefix, IEnumerable<string> devices, params string[] leaves)
+    {
+        foreach (var device in devices)
+            foreach (var leaf in leaves)
+                if (_clear.Count < MaxClear && Topic(prefix, device, leaf) is { } topic) _clear.Add(topic);
+    }
+
+    /// <summary>
+    /// Notes the retained topics a settings change (or a forgotten phone) leaves behind, compared with the last pass.
+    /// </summary>
+    private void NoteClears(AgentConfig all)
+    {
+        var now = (Publishing: Publishing(all), Prefix: all.Sentry.Mqtt.TopicPrefix, RetainSnapshot: all.Sentry.Mqtt.RetainSnapshot);
+        var gone = new List<string>();
+        while (_forgotten.TryDequeue(out var device)) gone.Add(device);
+        // a forgotten phone's topics are only there if they were published under the settings of the last pass
+        if (_last is { Publishing: true } before) Clear(before.Prefix, gone, State, Sensors, Snapshot);
+        if (_last is { Publishing: true } was && (was.Prefix != now.Prefix || !now.Publishing || (was.RetainSnapshot && !now.RetainSnapshot)))
+        {
+            var devices = sentry.MqttView().Select(v => v.Device);
+            if (was.Prefix != now.Prefix || !now.Publishing) Clear(was.Prefix, devices, State, Sensors, Snapshot);
+            else Clear(was.Prefix, devices, Snapshot);
+        }
+        _last = now;
+    }
+
+    /// <summary>Empties the noted retained topics; false when the connection went away meanwhile.</summary>
+    private async Task<bool> ClearAsync(CancellationToken ct)
+    {
+        foreach (var topic in _clear.ToList())
+        {
+            var result = await SendAsync(new(topic, [], true), ct);
+            if (result is MqttPublishResult.NotConnected) return false;
+            // refused (an access list): asking again every second would not change that
+            _clear.Remove(topic);
+            // published again when it is wanted there (the same prefix back, say)
+            _stateSent.Remove(topic);
+            _sensorsSent.Remove(topic);
+        }
+        return true;
+    }
+
     protected override async Task ExecuteAsync(CancellationToken ct)
     {
         sentry.EventRecorded += OnEvent;
         sentry.SnapshotStored += OnSnapshot;
+        sentry.Forgotten += OnForgotten;
         try
         {
             while (!ct.IsCancellationRequested)
@@ -107,13 +167,19 @@ public sealed class SentryMqtt(ConfigStore config, SentryService sentry, MqttCon
         {
             sentry.EventRecorded -= OnEvent;
             sentry.SnapshotStored -= OnSnapshot;
+            sentry.Forgotten -= OnForgotten;
         }
     }
 
-    /// <summary>One pass: the states and sensors that changed (all of them on a new connection), then the waiting events and photos.</summary>
+    /// <summary>
+    /// One pass: the retained topics left to empty, the states and sensors that changed (all of them on a new
+    /// connection), then the waiting events and photos.
+    /// </summary>
     internal async Task PassAsync(CancellationToken ct)
     {
         var all = config.Get();
+        NoteClears(all);
+        if (_clear.Count > 0 && mqtt.IsLive && !await ClearAsync(ct)) return;
         if (!Publishing(all) || !mqtt.IsLive)
         {
             // nothing goes out: what waited is dropped, and the next connection gets every state again

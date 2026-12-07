@@ -134,7 +134,7 @@ export const $ = (id) => document.getElementById(id);
 // the panel's own frames receive (MainActivity.bridgeKey). This wrapper adds it.
 const BRIDGE = ['battery', 'buzz', 'haptic', 'is24Hour', 'pcs', 'connectionSettings', 'selectPc', 'forgetPc', 'setBrightness', 'setHomeScreen', 'setOrientation',
   'setPinned', 'setVolumeKeys', 'setStandby', 'setLanguage', 'transport', 'sensors', 'version', 'canListen', 'listen', 'stopListening', 'cancelListening', 'trackpad', 'canWake', 'wakePc', 'openBridge', 'phoneMedia', 'phoneMediaArt', 'phoneMediaControl', 'phoneAudio', 'phoneVolume', 'phoneMute', 'openGitHubPullRequest', 'openClaudeSession',
-  'sentryArm', 'sentryDisarm', 'sentrySnapshot', 'sentryStatus'];
+  'sentryArm', 'sentryDisarm', 'sentrySnapshot', 'sentryStatus', 'sentryFlush'];
 export const bridge = typeof Android === 'undefined' ? null : Object.fromEntries(BRIDGE.filter((m) => typeof Android[m] === 'function')
   .map((m) => [m, (...args) => Android[m](window.__phoneboxKey || '', ...args)]));
 // Live preview inside the agent's layout editor: the layout comes from the editor (unsaved), not from the agent.
@@ -269,7 +269,12 @@ export async function api(path, method = 'GET', timeout = 2500) {
       // the app's bridge waits as long as this call does (X-PhoneBox-Timeout), not its own 4 s (#720)
       const r = await fetch(API + path, { method, signal: ctl.signal, cache: 'no-store', headers: { ...PANEL_HEADERS, 'X-PhoneBox-Timeout': String(timeout) } });
       needsSignIn(r);
-      if (!r.ok) throw Object.assign(new Error('HTTP ' + r.status), { status: r.status });
+      if (!r.ok) {
+        // the agent's own words for a refusal ({ error }), for a caller that shows them; the status is what decides
+        const error = (r.headers.get('content-type') || '').includes('json')
+          ? await r.json().then((b) => (typeof b?.error === 'string' ? b.error.slice(0, 200) : undefined), () => undefined) : undefined;
+        throw Object.assign(new Error('HTTP ' + r.status), { status: r.status, error });
+      }
       const ct = r.headers.get('content-type') || '';
       // Awaited on purpose: the timer is cleared in finally, so returning the promise unawaited let a response that
       // sent its headers and then stalled hold the caller for good, past its own deadline.
@@ -1914,8 +1919,8 @@ export function handleEvent(e) {
 }
 
 // ================================================================= Sentry (this phone as a camera for the computer)
-/** This phone's Sentry service as the app reports it ({ running, armed, permission, cameraOk, device, error }), or null
- *  without the app (a browser panel) or an app without Sentry. */
+/** This phone's Sentry service as the app reports it ({ running, armed, pendingDisarm, permission, cameraOk, device,
+ *  error }), or null without the app (a browser panel) or an app without Sentry. */
 export function sentryStatus() {
   if (PREVIEW || !bridge?.sentryStatus) return null;
   try { const s = JSON.parse(bridge.sentryStatus()); return s && typeof s === 'object' && 'running' in s ? s : null; } catch (_) { return null; }
@@ -1924,12 +1929,17 @@ let sentrySyncing = null;
 /**
  * Brings this phone's camera service in line with what the computer wants for it (GET /sentry/state): arms it with the
  * computer's settings, disarms it, or takes the photo the computer asked for. Called on the computer's `sentry` push, when
- * the panel comes back on screen, and by the widget. Only on a phone that runs Sentry (its service is on, or the camera was
- * allowed for it): a push meant for other phones never opens a permission dialog here.
+ * the panel comes back on screen, every half minute while it is on screen, and by the widget. Only on a phone that runs
+ * Sentry (its service is on, or the camera was allowed for it): a push meant for other phones never opens a permission
+ * dialog here. A disarm made on this phone that the computer has not heard of yet (the computer was out of reach) goes
+ * first, and the computer's state is not followed until it went: it still says "armed" from before, which would turn the
+ * camera back on. The app sends it and says so (onSentryStatus), and this runs again then.
  */
 export function sentrySync() {
   const st = sentryStatus();
-  if (!st || (!st.running && st.permission !== 'granted') || !online) return Promise.resolve();
+  if (!st || !online) return Promise.resolve();
+  if (st.pendingDisarm) { bridge.sentryFlush?.(); return Promise.resolve(); }
+  if (!st.running && st.permission !== 'granted') return Promise.resolve();
   if (sentrySyncing) return sentrySyncing;
   sentrySyncing = api('/sentry/state', 'GET', 6000).then((s) => {
     if (!s || typeof s !== 'object') return;
@@ -1940,11 +1950,24 @@ export function sentrySync() {
   return sentrySyncing;
 }
 // the app tells the panel when its service starts, stops or loses the camera; the widget listens
+let sentryDisarmWaited = false;
 window.onSentryStatus = (json) => {
   let s = null;
   try { s = JSON.parse(json); } catch (_) { return; }
+  const waited = sentryDisarmWaited;
+  sentryDisarmWaited = !!s?.pendingDisarm;
   document.dispatchEvent(new CustomEvent('pb-sentry', { detail: s }));
+  // the computer took the disarm made here: its state is the one to follow again
+  if (waited && !sentryDisarmWaited) sentrySync();
 };
+// While the panel is on screen it also checks in every half minute when the camera is not armed: a disarmed phone's
+// service polls nothing, and the computer would show it offline (it judges that by the last request it had from it).
+// It also catches a push from the computer that was missed.
+setInterval(() => {
+  if (idle() || !online) return;
+  const st = sentryStatus();
+  if (st && !st.armed) sentrySync();
+}, 30_000);
 
 export const WIDGET_ICONS = { camera: '📹', sentry: '🛡️', dictate: '🎙️', spectrum: '📶', 'app-console': '🎛️', discord: '💬', 'discord-bar': '🔊', steam: '👥', 'steam-activity': '🔔', slack: '💼', rules: '⚡', chargecare: '🔋', nextup: '⏭️', moon: '🌙', wordclock: '🔤', clock: '🕒', weather: '⛅', forecast: '🌦️', media: '🎵', lyrics: '🎤', stat: '📈', gauge: '⏲️', chart: '📊', meters: '💾', gpu: '🎮', quotas: '✳️', sessions: '🤖', 'llama-swap': '🦙',
   github: '🐙', processes: '⚙️', shortcuts: '🎛️', button: '🔘', worldclock: '🌍', calendar: '📅', pomodoro: '🍅', focushistory: '📈', countdown: '⏳', note: '📝', command: '💻',

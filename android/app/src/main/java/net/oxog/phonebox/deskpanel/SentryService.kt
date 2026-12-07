@@ -64,7 +64,9 @@ import kotlin.math.max
  * - one photo: the computer asked for a photo while Sentry was not armed; the camera opens, takes it, and the service
  *   stops again.
  * Everything goes through the app's AgentLink (USB, or Wi-Fi with this phone's own key), never a network path of its own.
- * What cannot be sent waits in small bounded queues and is retried.
+ * What cannot be sent waits in small bounded queues and is retried. A disarm made on the phone is kept in the app's
+ * preferences until the computer took it ([PendingDisarm]): the panel sends it too when no service runs any more, and
+ * nothing is armed on the computer's word while it waits.
  */
 class SentryService : Service(), LifecycleOwner, SensorEventListener {
 
@@ -106,6 +108,8 @@ class SentryService : Service(), LifecycleOwner, SensorEventListener {
     private val lightThrottle = SensorThrottle.light()
     private val batteryThrottle = SensorThrottle.battery()
     private val proximityThrottle = SensorThrottle.proximity()
+    /** "plugged in" or "on battery", for a battery reading sent when its interval is over. */
+    private var batteryDetail: String? = null
 
     private val sensors by lazy { getSystemService(Context.SENSOR_SERVICE) as SensorManager? }
     private val drainScheduled = AtomicBoolean(false)
@@ -148,6 +152,10 @@ class SentryService : Service(), LifecycleOwner, SensorEventListener {
             // Android 14 refuses a camera service without the camera permission or from the background
             Log.w(TAG, "Sentry could not start: $e")
             lastError = e.javaClass.simpleName
+            // the computer was told to arm (the panel asks it first): it must not go on showing this phone as armed with
+            // nothing watching; onDestroy sends it
+            if (action == ACTION_ARM && mode != Mode.ARMED) noteDisarmed(this, "could not start: ${e.javaClass.simpleName}")
+            else if (action == ACTION_SNAPSHOT) noteError("photo could not start: ${e.javaClass.simpleName}")
             if (mode == Mode.IDLE) stopSelf()
             return START_NOT_STICKY
         }
@@ -191,11 +199,12 @@ class SentryService : Service(), LifecycleOwner, SensorEventListener {
     }
 
     private fun disarm(detail: String?, tellAgent: Boolean) {
-        if (mode == Mode.ARMED && tellAgent) enqueueEvent("disarmed", detail = detail)
+        if (mode == Mode.ARMED && tellAgent) noteDisarmed(this, detail)
         mode = Mode.IDLE
         armed = false
         pendingShot = null
         main.removeCallbacks(pollTick)
+        main.removeCallbacks(sensorFlush)
         stopSensors()
         unbindCamera()
         changed()
@@ -228,6 +237,9 @@ class SentryService : Service(), LifecycleOwner, SensorEventListener {
             return
         }
         capturing = true
+        // the display may have turned since the camera was bound (a panel turned the other way up): read it now, or the
+        // photo comes out upside down
+        capture.targetRotation = displayRotation()
         capture.takePicture(cameraThread, object : ImageCapture.OnImageCapturedCallback() {
             override fun onCaptureSuccess(image: ImageProxy) {
                 val jpeg = try { encode(image) } catch (e: Throwable) {
@@ -449,13 +461,32 @@ class SentryService : Service(), LifecycleOwner, SensorEventListener {
             }
             Sensor.TYPE_LIGHT -> {
                 val lux = e.values[0].toDouble()
-                if (lux.isFinite() && lightThrottle.offer(lux, now)) enqueueEvent("light", value = lux)
+                if (!lux.isFinite()) return
+                if (lightThrottle.offer(lux, now)) enqueueEvent("light", value = lux) else scheduleSensorFlush(now)
             }
             Sensor.TYPE_PROXIMITY -> {
                 val near = if (e.values[0] < minOf(5f, e.sensor.maximumRange)) 1.0 else 0.0
-                if (proximityThrottle.offer(near, now)) enqueueEvent("proximity", value = near)
+                if (proximityThrottle.offer(near, now)) enqueueEvent("proximity", value = near) else scheduleSensorFlush(now)
             }
         }
+    }
+
+    /** A reading held back by its throttle goes when the throttle's interval is over (see [SensorThrottle]). */
+    private val sensorFlush = Runnable { flushSensors() }
+
+    private fun flushSensors() {
+        if (mode != Mode.ARMED) return
+        val now = SystemClock.elapsedRealtime()
+        lightThrottle.flush(now)?.let { enqueueEvent("light", value = it) }
+        proximityThrottle.flush(now)?.let { enqueueEvent("proximity", value = it) }
+        batteryThrottle.flush(now)?.let { enqueueEvent("battery", value = it, detail = batteryDetail) }
+        scheduleSensorFlush(now)
+    }
+
+    private fun scheduleSensorFlush(now: Long) {
+        val due = listOfNotNull(lightThrottle.dueIn(now), proximityThrottle.dueIn(now), batteryThrottle.dueIn(now)).minOrNull() ?: return
+        main.removeCallbacks(sensorFlush)
+        main.postDelayed(sensorFlush, due)
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
@@ -467,8 +498,10 @@ class SentryService : Service(), LifecycleOwner, SensorEventListener {
         if (level < 0 || scale <= 0) return
         val percent = (level * 100 / scale).toDouble()
         val plugged = i.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0
-        if (batteryThrottle.offer(percent, SystemClock.elapsedRealtime()))
-            enqueueEvent("battery", value = percent, detail = if (plugged) "plugged in" else "on battery")
+        batteryDetail = if (plugged) "plugged in" else "on battery"
+        val now = SystemClock.elapsedRealtime()
+        if (batteryThrottle.offer(percent, now)) enqueueEvent("battery", value = percent, detail = batteryDetail)
+        else scheduleSensorFlush(now)
     }
 
     // ------------------------------------------------------------------------------------------------ the agent
@@ -491,7 +524,7 @@ class SentryService : Service(), LifecycleOwner, SensorEventListener {
             val text = try { reply?.body?.use { it.readBytes().take(16_384).toByteArray().toString(Charsets.UTF_8) } } catch (_: Exception) { null }
             val state = if (code in 200..299 && text != null) SentryState.parse(text, base) else null
             main.post { onState(code, state) }
-            drainNow(l) // anything that waited for the computer goes now that it may answer again
+            drainNow(applicationContext, l) // anything that waited for the computer goes now that it may answer again
         }
     }
 
@@ -520,7 +553,9 @@ class SentryService : Service(), LifecycleOwner, SensorEventListener {
     }
 
     private fun enqueueEvent(type: String, value: Double? = null, detail: String? = null) {
-        events.add(Outgoing.Event(SentryEvents.json(type, System.currentTimeMillis(), value, detail)))
+        val item = Outgoing.Event(SentryEvents.json(type, System.currentTimeMillis(), value, detail))
+        // a reading only matters as the latest of its kind: it replaces the one before instead of pushing alerts out of the queue
+        if (type in SENSOR_TYPES) readings.put(type, item) else events.add(item)
         drain()
     }
 
@@ -529,7 +564,7 @@ class SentryService : Service(), LifecycleOwner, SensorEventListener {
         if (!drainScheduled.compareAndSet(false, true)) return
         val queued = onNet {
             drainScheduled.set(false)
-            link?.let { drainNow(it) }
+            link?.let { drainNow(applicationContext, it) }
         }
         if (!queued) drainScheduled.set(false)
     }
@@ -538,7 +573,7 @@ class SentryService : Service(), LifecycleOwner, SensorEventListener {
 
     override fun onDestroy() {
         getSharedPreferences(AgentLink.PAIRING_PREFS, Context.MODE_PRIVATE).unregisterOnSharedPreferenceChangeListener(pairingChanged)
-        if (mode == Mode.ARMED) enqueueEvent("disarmed", detail = "stopped by Android")
+        if (mode == Mode.ARMED) noteDisarmed(this, "stopped by Android")
         mode = Mode.IDLE
         main.removeCallbacksAndMessages(null)
         stopSensors()
@@ -547,8 +582,10 @@ class SentryService : Service(), LifecycleOwner, SensorEventListener {
         instance = null
         running = false
         armed = false
-        // what is queued (a disarmed event, the last photo) still goes out, then the link's threads are freed
-        onNet { link?.let { drainNow(it); it.close() }; link = null }
+        // what is queued (the disarm, the last photo) still goes out, then the link's threads are freed; what the computer
+        // did not take waits for the next session, or for the panel (flush)
+        val app = applicationContext
+        onNet { link?.let { drainNow(app, it); it.close() }; link = null }
         net.shutdown()
         cameraThread.shutdown()
         changed()
@@ -630,6 +667,9 @@ class SentryService : Service(), LifecycleOwner, SensorEventListener {
         private const val ONE_SHOT_TIMEOUT_MS = 30_000L
         private const val MAX_ATTEMPTS = 5
         const val DISARMED_ON_PHONE = "disarmed on the phone"
+        private val SENSOR_TYPES = setOf("light", "proximity", "battery")
+        private const val PREFS = "sentry"
+        private const val PENDING_DISARM = "pending-disarm"
 
         @Volatile var running = false
             private set
@@ -651,6 +691,40 @@ class SentryService : Service(), LifecycleOwner, SensorEventListener {
          */
         private val events = SentryQueue<Outgoing>(50, 64_000) { it.size }
         private val snapshots = SentryQueue<Outgoing>(3, 4_500_000) { it.size }
+        private val readings = SentryLatest<Outgoing>()
+        /** One sender at a time: the service's and the panel's ([flush]) would otherwise reorder what they share. */
+        private val drainLock = Any()
+
+        @Volatile private var pendingStore: PendingDisarm? = null
+
+        /** The disarm waiting for the computer, in the app's preferences (see [PendingDisarm]). */
+        private fun pending(context: Context): PendingDisarm = pendingStore ?: synchronized(this) {
+            pendingStore ?: context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).let { prefs ->
+                PendingDisarm({ prefs.getString(PENDING_DISARM, null) }, { v ->
+                    val edit = prefs.edit()
+                    if (v == null) edit.remove(PENDING_DISARM) else edit.putString(PENDING_DISARM, v)
+                    edit.apply()
+                })
+            }.also { pendingStore = it }
+        }
+
+        /** True while a disarm made on this phone has not reached the computer: nothing is armed until it did. */
+        fun disarmWaiting(context: Context): Boolean = pending(context).waiting
+
+        /** This phone stopped watching, or never started although the computer was told to arm: kept until the computer takes it. */
+        fun noteDisarmed(context: Context, detail: String?) =
+            pending(context).note(SentryEvents.json("disarmed", System.currentTimeMillis(), null, detail))
+
+        /** A problem for the computer's log, sent with the next drain (a photo that could not start, say). */
+        fun noteError(detail: String) {
+            events.add(Outgoing.Event(SentryEvents.json("error", System.currentTimeMillis(), null, detail)))
+        }
+
+        /**
+         * Sends what waits for the computer over [link], from the panel (MainActivity) when the service is not there to:
+         * a disarm made on the phone first of all. Any thread but the main one.
+         */
+        fun flush(context: Context, link: AgentLink) = drainNow(context, link)
 
         /** Snapshot requests already taken (the poll and the panel's push both report a request until it is answered). */
         private val claimed = LinkedHashSet<String>()
@@ -663,16 +737,21 @@ class SentryService : Service(), LifecycleOwner, SensorEventListener {
             return true
         }
 
-        /** Arm, or apply new settings to an armed service. Main thread; [activity] must be on screen (Android 14). */
-        fun arm(activity: Activity, s: SentrySettings) {
-            instance?.let { it.arm(s); return }
-            start(activity, Intent(activity, SentryService::class.java).setAction(ACTION_ARM).putExtra(EXTRA_SETTINGS, s.json().toString()))
+        /**
+         * Arm, or apply new settings to an armed service. Main thread; [activity] must be on screen (Android 14). False
+         * when nothing was armed: a disarm still waits for the computer (send it first, see [flush]), or Android refused
+         * the start (noted for the computer then).
+         */
+        fun arm(activity: Activity, s: SentrySettings): Boolean {
+            if (disarmWaiting(activity)) return false
+            instance?.let { it.arm(s); return true }
+            return start(activity, Intent(activity, SentryService::class.java).setAction(ACTION_ARM).putExtra(EXTRA_SETTINGS, s.json().toString()))
         }
 
-        /** Take one photo: with the armed camera, or a photo-only start. Main thread. */
-        fun snapshot(activity: Activity, id: String) {
-            instance?.let { it.snapshot(id); return }
-            start(activity, Intent(activity, SentryService::class.java).setAction(ACTION_SNAPSHOT).putExtra(EXTRA_ID, id))
+        /** Take one photo: with the armed camera, or a photo-only start. Main thread. False when Android refused the start. */
+        fun snapshot(activity: Activity, id: String): Boolean {
+            instance?.let { it.snapshot(id); return true }
+            return start(activity, Intent(activity, SentryService::class.java).setAction(ACTION_SNAPSHOT).putExtra(EXTRA_ID, id))
         }
 
         /** Main thread. Stopping needs no foreground. */
@@ -681,28 +760,44 @@ class SentryService : Service(), LifecycleOwner, SensorEventListener {
             if (s.mode == Mode.ARMED) s.disarm(detail, tellAgent = true)
         }
 
-        private fun start(context: Context, intent: Intent) {
+        /** False when Android refused the start; an arm refused so is noted for the computer, which was told to arm. */
+        private fun start(context: Context, intent: Intent): Boolean {
             try {
                 if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent) else context.startService(intent)
+                return true
             } catch (e: Exception) {
                 // Android 12+ refuses a foreground start from the background
                 Log.w(TAG, "Sentry could not start: $e")
                 lastError = e.javaClass.simpleName
+                if (intent.action == ACTION_ARM) noteDisarmed(context, "could not start: ${e.javaClass.simpleName}")
+                else noteError("photo could not start: ${e.javaClass.simpleName}")
+                return false
             }
         }
 
-        /** Network thread. Stops at the first item the computer did not take for a reason that may pass. */
-        private fun drainNow(link: AgentLink) {
-            for (queue in listOf(events, snapshots)) {
-                while (true) {
-                    val item = queue.poll() ?: break
-                    if (!send(link, item)) { queue.putBack(item); return }
-                }
+        /**
+         * Network thread. The alerts first, in the order they happened (all before a waiting disarm, since arming waits
+         * for it), then the disarm, the latest readings and the photos. Stops when the computer cannot be reached, and at
+         * the first item it did not take for a reason that may pass.
+         */
+        private fun drainNow(context: Context, link: AgentLink) = synchronized(drainLock) {
+            if (!drainQueue(link, events)) return@synchronized
+            if (!pending(context).deliver { body -> status(post(link, Outgoing.Event(body))) }) return@synchronized
+            while (true) {
+                val (type, item) = readings.poll() ?: break
+                if (!send(link, item)) { readings.putBack(type, item); return@synchronized }
+            }
+            drainQueue(link, snapshots)
+        }
+
+        private fun drainQueue(link: AgentLink, queue: SentryQueue<Outgoing>): Boolean {
+            while (true) {
+                val item = queue.poll() ?: return true
+                if (!send(link, item)) { queue.putBack(item); return false }
             }
         }
 
-        /** True when [item] is done with: taken, or refused for good (it would be refused again), or tried too often. */
-        private fun send(link: AgentLink, item: Outgoing): Boolean {
+        private fun post(link: AgentLink, item: Outgoing): AgentLink.Reply? {
             val reply = try {
                 when (item) {
                     is Outgoing.Event -> link.request("POST", "/api/sentry/event", item.body.toByteArray(), "application/json")
@@ -711,10 +806,18 @@ class SentryService : Service(), LifecycleOwner, SensorEventListener {
                 }
             } catch (_: Exception) { null }
             try { reply?.body?.close() } catch (_: Exception) {}
-            val code = reply?.code ?: 503
-            if (code in 200..299) return true
+            return reply
+        }
+
+        /** The reply's status, or null when there was no route to the computer at all (no reply, or the link's own 503). */
+        private fun status(reply: AgentLink.Reply?): Int? =
+            if (reply == null || (reply.code == 503 && !reply.transportUnknown)) null else reply.code
+
+        /** True when [item] is done with: taken, or refused for good (it would be refused again), or tried too often. */
+        private fun send(link: AgentLink, item: Outgoing): Boolean {
             // no route to the computer at all: keep it for when it answers again, without counting the try
-            if (reply == null || (code == 503 && !reply.transportUnknown)) return false
+            val code = status(post(link, item)) ?: return false
+            if (code in 200..299) return true
             // a 4xx other than a timeout or a rate limit will not change on a retry
             if (code in 400..499 && code != 408 && code != 429) {
                 Log.w(TAG, "Sentry upload refused: HTTP $code")

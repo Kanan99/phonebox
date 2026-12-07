@@ -192,14 +192,112 @@ class SentryTest {
     }
 
     @Test
-    fun proximityGoesOnEveryChange() {
+    fun aChangeInsideTheMinuteIsSentWhenTheMinuteIsOver() {
+        val l = SensorThrottle.light()
+        assertTrue(l.offer(300.0, 0))
+        assertFalse(l.offer(0.0, 20_000)) // the lamp went off: held back, not dropped
+        assertEquals(40_000L, l.dueIn(20_000))
+        assertNull("not before the minute is over", l.flush(59_999))
+        assertEquals(0.0, l.flush(60_000)!!, 0.0)
+        assertNull(l.dueIn(60_000))
+        assertNull("sent once", l.flush(200_000))
+        // a change that went back to what was last sent leaves nothing to send
+        assertFalse(l.offer(300.0, 70_000))
+        assertFalse(l.offer(1.0, 80_000))
+        assertNull(l.flush(130_000))
+        // the latest of several waits
+        assertFalse(l.offer(300.0, 90_000))
+        assertFalse(l.offer(500.0, 100_000))
+        assertEquals(500.0, l.flush(120_000)!!, 0.0)
+        l.offer(10.0, 130_000)
+        l.reset()
+        assertNull(l.dueIn(130_000))
+    }
+
+    @Test
+    fun proximityGoesAtMostOnceIn5SecondsAndItsLastStateAlways() {
         val p = SensorThrottle.proximity()
         assertTrue(p.offer(0.0, 0))
         assertFalse(p.offer(0.0, 10))
-        assertTrue(p.offer(1.0, 20))
-        assertTrue(p.offer(0.0, 30))
+        assertTrue(p.offer(1.0, 6_000))
+        // a flapping sensor: one reading at most in 5 seconds, whatever it does meanwhile
+        var sent = 0
+        var computerHas = 1.0
+        var value = 1.0
+        for (t in 6_100L until 30_000L step 100) {
+            value = if ((t / 300) % 2 == 0L) 0.0 else 1.0
+            if (p.offer(value, t)) { sent++; computerHas = value }
+            p.flush(t)?.let { sent++; computerHas = it }
+        }
+        assertTrue("sent $sent", sent <= 5)
+        // once it settles, the computer has the state it settled on
+        p.flush(40_000)?.let { computerHas = it }
+        assertEquals(value, computerHas, 0.0)
         p.reset()
-        assertTrue(p.offer(0.0, 40))
+        assertTrue(p.offer(0.0, 40_100))
+    }
+
+    // ------------------------------------------------------------------------------------------------ readings
+
+    @Test
+    fun onlyTheLatestReadingOfEachKindWaits() {
+        val r = SentryLatest<String>()
+        r.put("light", "l1"); r.put("battery", "b1"); r.put("light", "l2")
+        assertEquals(2, r.size())
+        assertEquals("battery" to "b1", r.poll())
+        val light = r.poll()!!
+        assertEquals("light" to "l2", light)
+        assertNull(r.poll())
+        // could not be sent: back in front, unless a newer one came meanwhile
+        r.put("proximity", "p1")
+        r.putBack(light.first, light.second)
+        assertEquals("light" to "l2", r.poll())
+        val p = r.poll()!!
+        r.put("proximity", "p2")
+        r.putBack(p.first, p.second)
+        assertEquals("proximity" to "p2", r.poll())
+        assertNull(r.poll())
+    }
+
+    // ------------------------------------------------------------------------------------------------ a disarm on the phone
+
+    private class Prefs { var value: String? = null }
+
+    private fun pendingIn(prefs: Prefs) = PendingDisarm({ prefs.value }, { prefs.value = it })
+
+    @Test
+    fun aDisarmWaitsUntilTheComputerTookIt() {
+        val prefs = Prefs()
+        val p = pendingIn(prefs)
+        assertTrue("nothing waits: nothing to send", p.deliver { error("not sent") })
+        p.note(SentryEvents.json("disarmed", 1_800_000_000_000, null, SentryService.DISARMED_ON_PHONE))
+        assertTrue(p.waiting)
+        // the computer is out of reach: it stays, also for a new start of the app (it lives in the preferences)
+        assertFalse(p.deliver { null })
+        assertTrue(pendingIn(prefs).waiting)
+        // refused (Sentry off, say): it stays too, for when the computer takes it
+        assertTrue(p.deliver { 403 })
+        assertTrue(p.waiting)
+        var sent: String? = null
+        assertTrue(p.deliver { sent = it; 204 })
+        assertFalse(p.waiting)
+        assertEquals("disarmed", JSONObject(sent!!).getString("type"))
+        assertEquals(1_800_000_000_000, JSONObject(sent!!).getLong("at"))
+    }
+
+    @Test
+    fun aNewerDisarmIsNotForgottenWithAnOlderOne() {
+        val prefs = Prefs()
+        val p = pendingIn(prefs)
+        p.note("old")
+        // while "old" is on its way, the phone is disarmed again
+        assertTrue(p.deliver { p.note("new"); 204 })
+        assertTrue(p.waiting)
+        assertTrue(p.deliver { assertEquals("new", it); 204 })
+        assertFalse(p.waiting)
+        p.note("x")
+        p.forget()
+        assertFalse(p.waiting)
     }
 
     // ------------------------------------------------------------------------------------------------ offline queue

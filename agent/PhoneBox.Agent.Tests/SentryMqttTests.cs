@@ -38,6 +38,15 @@ public sealed class SentryMqttTests : IAsyncDisposable
         return new ConfigStore(path);
     }
 
+    /// <summary>New Sentry settings in the same file, written a second later so the store sees the change.</summary>
+    private void Rewrite(int port, string sentry)
+    {
+        var path = Path.Combine(_dir, "config.json");
+        var before = File.GetLastWriteTimeUtc(path);
+        Store(port, sentry);
+        File.SetLastWriteTimeUtc(path, before.AddSeconds(1));
+    }
+
     private async Task<(SentryService Sentry, MqttConnection Mqtt)> Start(MqttTestBroker broker, string sentryJson, bool publisher = true)
     {
         var store = Store(broker.Port, sentryJson);
@@ -193,6 +202,55 @@ public sealed class SentryMqttTests : IAsyncDisposable
         Assert.Equal(80, second.GetProperty("battery").GetDouble());
         // a reading is an event on the event topic as well
         await Until(() => On(broker, "phonebox/sentry/cam01/event").Count == 3, "the readings as events");
+    }
+
+    private static bool Emptied(MqttTestBroker broker, string topic) => On(broker, topic).Any(p => p.Payload == "" && p.Retain);
+
+    [Fact]
+    public async Task RetainedMessagesAreTakenBackWhenTheyShouldNoLongerBeThere()
+    {
+        using var broker = await MqttTestBroker.StartAsync();
+        var (sentry, _) = await Start(broker, "\"enabled\":true,\"mqtt\":{\"publish\":true,\"retainSnapshot\":true,\"topicPrefix\":\"a\"}");
+        sentry.State(Phone, null);
+        // live first: what comes before the first live pass is dropped, like anything while the broker is unreachable
+        await Until(() => On(broker, "a/cam01/state").Count >= 1, "the state");
+        sentry.Record(Phone, null, "battery", 1, 80, null);
+        sentry.StoreSnapshot(Phone, null, "request", null, SentryServiceTests.Jpeg);
+        await Until(() => On(broker, "a/cam01/snapshot").Count >= 1 && On(broker, "a/cam01/sensors").Count >= 1, "the retained photo");
+
+        // "Retain the latest photo" turned off: the photo on the broker is emptied, the state and the sensors stay
+        Rewrite(broker.Port, "\"enabled\":true,\"mqtt\":{\"publish\":true,\"topicPrefix\":\"a\"}");
+        await Until(() => Emptied(broker, "a/cam01/snapshot"), "the photo emptied");
+        Assert.False(Emptied(broker, "a/cam01/state"));
+        Assert.False(Emptied(broker, "a/cam01/sensors"));
+
+        // another prefix: everything under the old one is emptied, and the phone goes on under the new one
+        Rewrite(broker.Port, "\"enabled\":true,\"mqtt\":{\"publish\":true,\"topicPrefix\":\"b\"}");
+        await Until(() => Emptied(broker, "a/cam01/state") && Emptied(broker, "a/cam01/sensors"), "the old prefix emptied");
+        await Until(() => On(broker, "b/cam01/state").Any(p => p.Payload == "disarmed"), "the state under the new prefix");
+
+        // a forgotten phone leaves nothing behind
+        sentry.Forget(Phone);
+        await Until(() => Emptied(broker, "b/cam01/state") && Emptied(broker, "b/cam01/sensors") && Emptied(broker, "b/cam01/snapshot"), "the forgotten phone's topics emptied");
+    }
+
+    [Fact]
+    public async Task TurningPublishingOffEmptiesTheRetainedTopics()
+    {
+        using var broker = await MqttTestBroker.StartAsync();
+        var (sentry, _) = await Start(broker, "\"enabled\":true,\"mqtt\":{\"publish\":true}");
+        sentry.State(Phone, null);
+        await Until(() => On(broker, "phonebox/sentry/cam01/state").Count >= 1, "the state");
+        Rewrite(broker.Port, "\"enabled\":true,\"mqtt\":{\"publish\":false}");
+        await Until(() => Emptied(broker, "phonebox/sentry/cam01/state"), "the state emptied");
+        // and Sentry turned off altogether does the same
+        int Sent(string payload) => On(broker, "phonebox/sentry/cam01/state").Count(p => p.Payload == payload);
+        var states = Sent("disarmed");
+        Rewrite(broker.Port, "\"enabled\":true,\"mqtt\":{\"publish\":true}");
+        await Until(() => Sent("disarmed") > states, "the state again");
+        var emptied = Sent("");
+        Rewrite(broker.Port, "\"enabled\":false,\"mqtt\":{\"publish\":true}");
+        await Until(() => Sent("") > emptied, "the state emptied again");
     }
 
     [Fact]

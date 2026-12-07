@@ -255,6 +255,101 @@ public sealed class SentryServiceTests : IDisposable
     }
 
     [Fact]
+    public void ADisarmMadeOnThePhoneWhileTheComputerWasAwayUndoesTheArmBeforeIt()
+    {
+        var sentry = New();
+        var armedAt = _now;
+        sentry.Command(SentryService.Arm, Phone, addUnknown: true, "test");
+        // disarmed on the phone five minutes later, out of reach; the event arrives when the computer is back
+        _now += 20 * 60_000;
+        var seq = _push.Seq;
+        Assert.Equal(SentryResult.Ok, sentry.Record(Phone, null, "disarmed", armedAt + 5 * 60_000, null, "disarmed on the phone"));
+        Assert.False(sentry.State(Phone, null).Armed);
+        Assert.False(Assert.Single(Events("sentry", seq)).Data!.Value.GetProperty("armed").GetBoolean());
+    }
+
+    [Fact]
+    public void ALateReportDoesNotUndoACommandSentAfterIt()
+    {
+        var sentry = New();
+        sentry.State(Phone, null);
+        var phoneDisarmedAt = _now;
+        _now += 5 * 60_000;
+        sentry.Command(SentryService.Arm, Phone, addUnknown: false, "test"); // armed on the computer after the phone's disarm
+        _now += 5 * 60_000;
+        Assert.Equal(SentryResult.Ignored, sentry.Record(Phone, null, "disarmed", phoneDisarmedAt, null, "disarmed on the phone"));
+        Assert.True(sentry.State(Phone, null).Armed);
+        // the same for an old "armed" against a later disarm
+        sentry.Command(SentryService.Disarm, Phone, addUnknown: false, "test");
+        Assert.Equal(SentryResult.Ignored, sentry.Record(Phone, null, "armed", phoneDisarmedAt + 60_000, null, null));
+        Assert.False(sentry.State(Phone, null).Armed);
+
+        // a report right after a command is about that command, even from a phone whose clock is a few seconds behind
+        sentry.Command(SentryService.Arm, Phone, addUnknown: false, "test");
+        _now += 1000;
+        Assert.Equal(SentryResult.Ok, sentry.Record(Phone, null, "disarmed", _now - 6000, null, "camera permission refused"));
+        Assert.False(sentry.State(Phone, null).Armed);
+    }
+
+    [Fact]
+    public void QueuedAlertsAreJudgedByThePhonesClock()
+    {
+        WriteConfig("\"enabled\":true,\"cooldownSec\":30");
+        var sentry = New();
+        sentry.Command(SentryService.Arm, Phone, addUnknown: true, "test");
+        // three alerts a minute apart, queued while the computer was away, arrive in one burst
+        var t = _now - 5 * 60_000;
+        Assert.Equal(SentryResult.Ok, sentry.Record(Phone, null, "motion", t, 0.2, null));
+        Assert.Equal(SentryResult.Ok, sentry.Record(Phone, null, "motion", t + 60_000, 0.2, null));
+        Assert.Equal(SentryResult.Ok, sentry.Record(Phone, null, "motion", t + 120_000, 0.2, null));
+        Assert.Equal(SentryResult.Ignored, sentry.Record(Phone, null, "motion", t + 130_000, 0.2, null)); // within the cooldown
+        Assert.Equal(SentryResult.Ok, sentry.Record(Phone, null, "tamper", t + 10_000, 2, null)); // tamper has its own
+        Assert.Equal(SentryResult.Ok, sentry.Record(Phone, null, "tamper", t + 50_000, 2, null));
+        Assert.Equal(3, sentry.Events(Phone, 50).Count(e => e.Type == "motion"));
+        Assert.Equal(t + 120_000, sentry.Events(Phone, 50).First(e => e.Type == "motion").At);
+
+        // a clock too far ahead is not believed: the agent's own decides, so it cannot open the cooldown early
+        Assert.Equal(SentryResult.Ok, sentry.Record(Phone, null, "motion", _now, 0.2, null));
+        Assert.Equal(SentryResult.Ignored, sentry.Record(Phone, null, "motion", _now + 3600_000, 0.2, null));
+        Assert.Equal(_now, SentryService.EventTime(_now + SentryService.PhoneAheadMs + 1, _now));
+        Assert.Equal(_now - 1000, SentryService.EventTime(_now - 1000, _now));
+        Assert.Equal(_now, SentryService.EventTime(_now - SentryService.PhoneBehindMs - 1, _now));
+        // the phone's clock set back an hour: the agent's clock keeps alerts going instead of silencing them for that hour
+        _now += 31_000;
+        Assert.Equal(SentryResult.Ok, sentry.Record(Phone, null, "motion", t - 3600_000, 0.2, null));
+    }
+
+    [Fact]
+    public void SensorReadingsDoNotUseUpTheAlertsShare()
+    {
+        var sentry = New();
+        sentry.Command(SentryService.Arm, Phone, addUnknown: true, "test");
+        for (var i = 0; i < SentryService.SensorsPerMinute; i++) Assert.Equal(SentryResult.Ok, sentry.Record(Phone, null, "proximity", i + 1, i % 2, null));
+        Assert.Equal(SentryResult.TooMany, sentry.Record(Phone, null, "proximity", 99, 1, null));
+        Assert.Equal(SentryResult.TooMany, sentry.Record(Phone, null, "light", 99, 12, null));
+        Assert.Equal(SentryResult.Ok, sentry.Record(Phone, null, "motion", 100, 0.5, null));
+        Assert.Equal(SentryResult.Ok, sentry.Record(Phone, null, "disarmed", 101, null, null));
+    }
+
+    [Fact]
+    public void APhoneIsOnlineWhileAnyOfItsRequestsArrive()
+    {
+        long panelRequest = 0;
+        var sentry = new SentryService(_store, _push, new ListLogger<SentryService>(), Path.Combine(_dir, "sentry"), () => _now, () => _local,
+            id => id == Phone ? panelRequest : 0);
+        sentry.State(Phone, null);
+        _now += SentryService.OfflineAfterMs;
+        Assert.False(Json(Assert.Single(sentry.Status())).GetProperty("online").GetBoolean());
+        Assert.Equal("offline", Assert.Single(sentry.MqttView()).State);
+        // disarmed, its service polls nothing, but its panel still talks to the computer
+        panelRequest = _now - 5000;
+        var s = Json(Assert.Single(sentry.Status()));
+        Assert.True(s.GetProperty("online").GetBoolean());
+        Assert.Equal(panelRequest, s.GetProperty("lastSeen").GetInt64());
+        Assert.Equal("disarmed", Assert.Single(sentry.MqttView()).State);
+    }
+
+    [Fact]
     public void SensorReadingsUpdateValuesWithoutFillingTheLog()
     {
         var sentry = New();
@@ -381,6 +476,33 @@ public sealed class SentryServiceTests : IDisposable
     }
 
     [Fact]
+    public void LoweredLimitsApplyAtOnce()
+    {
+        WriteConfig("\"enabled\":true,\"keepSnapshots\":5,\"keepEvents\":50");
+        var sentry = New();
+        for (var i = 0; i < 5; i++) { _now += 1000; sentry.StoreSnapshot(Phone, null, "motion", null, [.. Jpeg, (byte)i]); }
+        for (var i = 0; i < 20; i++) sentry.Record(Phone, null, "error", i + 1, null, "e" + i);
+        var folder = Path.Combine(_dir, "sentry", SentryService.FolderOf(Phone));
+        Assert.Equal(5, Directory.GetFiles(folder, "*.jpg").Length);
+
+        // saved in Settings: the extra photos leave the disk then, not at the phone's next photo
+        WriteConfig("\"enabled\":true,\"keepSnapshots\":2,\"keepEvents\":10");
+        sentry.ApplyLimits();
+        Assert.Equal(2, Directory.GetFiles(folder, "*.jpg").Length);
+        Assert.Equal(4, sentry.Snapshot(Phone, 0)!.Jpeg[^1]);
+        Assert.Null(sentry.Snapshot(Phone, 2));
+        Assert.Equal(10, sentry.Events(Phone, 1000).Count);
+        Assert.Equal(2, Json(Assert.Single(sentry.Status())).GetProperty("snapshotCount").GetInt32());
+        // and the file was written so
+        Assert.Equal(10, JsonDocument.Parse(File.ReadAllText(Path.Combine(folder, "state.json"))).RootElement.GetProperty("events").GetArrayLength());
+
+        // edited by hand in the file: the next read applies it
+        WriteConfig("\"enabled\":true,\"keepSnapshots\":1,\"keepEvents\":10");
+        Assert.Equal(1, Json(Assert.Single(sentry.Status())).GetProperty("snapshotCount").GetInt32());
+        Assert.Single(Directory.GetFiles(folder, "*.jpg"));
+    }
+
+    [Fact]
     public void OnlyJpegsAreStored()
     {
         var sentry = New();
@@ -410,7 +532,10 @@ public sealed class SentryServiceTests : IDisposable
         sentry.StoreSnapshot(Phone, null, "motion", null, Jpeg);
         var folder = Path.Combine(_dir, "sentry", SentryService.FolderOf(Phone));
         Assert.True(Directory.Exists(folder));
+        var forgotten = new List<string>();
+        sentry.Forgotten += forgotten.Add;
         Assert.True(sentry.Forget(Phone));
+        Assert.Equal([Phone], forgotten); // MQTT empties its retained topics
         Assert.False(Directory.Exists(folder));
         Assert.Empty(sentry.Status());
         Assert.False(sentry.Forget(Phone));

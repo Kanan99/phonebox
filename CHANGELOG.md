@@ -3,7 +3,8 @@
 ## Unreleased
 
 - Sentry: a paired Android phone becomes a motion camera and sensor while the computer runs (off by default, **Settings
-  › General › Sentry**). Armed from its **Sentry** widget, another phone's or the agent's API, it sends a still photo on
+  › General › Sentry**). Armed from its own **Sentry** widget, MQTT or the agent's API on this computer (another phone's
+  widget only views it), it sends a still photo on
   motion or on request, a tamper alert when it is moved, and its light, proximity and battery readings. The agent keeps
   each phone's armed state, its event log and its latest photos in an owner-only `sentry` folder next to the settings
   (bounded, oldest first; **Forget** deletes a phone's), shows a notification on the panels (not waking the screen
@@ -13,6 +14,8 @@
 - Sentry: optional MQTT, on the broker in **Settings › General › MQTT**: each phone's state (retained), events, photos
   and sensor readings (at most once a minute) under `phonebox/sentry/<device>/…`, and `arm`, `disarm` and `snapshot`
   commands on `…/<device>/cmd` (retained commands are ignored). Both off by default; for Home Assistant see the guide.
+  What it retained is emptied on the broker when it should no longer be there (the photo once its retain switch is off,
+  a forgotten phone's topics, everything when publishing stops, the old prefix's topics).
 
 - Security: each phone now has a Wi-Fi key of its own, revocable one by one. Every paired phone used to hold the
   same key, so a lost or sold phone (or a copy of its app data) kept access until every phone was unpaired, and the

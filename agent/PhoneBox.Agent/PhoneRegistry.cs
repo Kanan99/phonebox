@@ -40,4 +40,10 @@ public static class PhoneRegistry
     }
 
     public static IReadOnlyCollection<PhoneSeen> All() => Seen.Values.ToList();
+
+    /// <summary>
+    /// When the phone last sent a request over USB or Wi-Fi (unix ms), 0 for never. The local port does not count: a
+    /// request there comes from this computer, whatever device id it names.
+    /// </summary>
+    public static long LastRequest(string id) => Seen.TryGetValue(id, out var s) && s.Via != "local" ? s.LastSeen : 0;
 }

@@ -279,29 +279,120 @@ class TamperDetector(
 
 /**
  * At most one event per [intervalMs], and only when the value moved enough from the one last sent ([changed]); the
- * first value always goes. Light and battery use it (once a minute at most), proximity sends every change.
+ * first value always goes. A change that comes inside the interval is not lost: the latest one waits ([pending]) and
+ * goes when the interval is over ([flush]), so the computer ends up with the value the sensor settled on (a lamp
+ * switched on a few seconds after the last reading would otherwise show as dark until the next change).
+ * Light and battery go at most once a minute, proximity at most once in 5 seconds (a flapping sensor coalesced).
  */
 class SensorThrottle(private val intervalMs: Long, private val changed: (old: Double, new: Double) -> Boolean) {
     private var lastAt = Long.MIN_VALUE / 2
     private var last: Double? = null
 
+    /** The latest value held back by the interval, or null. */
+    var pending: Double? = null
+        private set
+
     fun offer(value: Double, nowMs: Long): Boolean {
         val old = last
-        if (old != null && (nowMs - lastAt < intervalMs || !changed(old, value))) return false
-        last = value
-        lastAt = nowMs
+        if (old != null && !changed(old, value)) { pending = null; return false } // back where it was: nothing to send
+        if (old != null && nowMs - lastAt < intervalMs) { pending = value; return false }
+        send(value, nowMs)
         return true
     }
 
-    fun reset() { last = null; lastAt = Long.MIN_VALUE / 2 }
+    /** The held-back value once its interval is over (it counts as sent then), else null. */
+    fun flush(nowMs: Long): Double? {
+        val value = pending ?: return null
+        if (nowMs - lastAt < intervalMs) return null
+        send(value, nowMs)
+        return value
+    }
+
+    /** How long until [flush] has something to send (0: now), or null when nothing waits. */
+    fun dueIn(nowMs: Long): Long? = if (pending == null) null else max(0L, lastAt + intervalMs - nowMs)
+
+    private fun send(value: Double, nowMs: Long) {
+        last = value
+        lastAt = nowMs
+        pending = null
+    }
+
+    fun reset() { last = null; lastAt = Long.MIN_VALUE / 2; pending = null }
 
     companion object {
         /** Lux: a tenth or 5 lx, whichever is more (a lamp, a door opening; not the drift of daylight). */
         fun light() = SensorThrottle(60_000) { a, b -> abs(b - a) >= max(5.0, a * 0.10) }
         /** Battery percent: any change, at most once a minute. */
         fun battery() = SensorThrottle(60_000) { a, b -> a != b }
-        /** Proximity 0/1: every change. */
-        fun proximity() = SensorThrottle(0) { a, b -> a != b }
+        /**
+         * Proximity 0/1: a change at most once in 5 seconds, the last one always. A hand waved over the phone, or a
+         * sensor that flaps, would otherwise send a reading for each swing and crowd out the alerts.
+         */
+        fun proximity() = SensorThrottle(5_000) { a, b -> a != b }
+    }
+}
+
+/**
+ * The latest reading of each kind (light, proximity, battery) waiting for the computer. Only the newest matters, so a
+ * new one replaces the one before instead of taking a place in the queue of alerts, which a sensor would otherwise
+ * fill while the computer is out of reach. Thread-safe, like [SentryQueue].
+ */
+class SentryLatest<T> {
+    private val items = LinkedHashMap<String, T>()
+
+    @Synchronized
+    fun put(key: String, item: T) {
+        items.remove(key) // the newest goes last
+        items[key] = item
+    }
+
+    @Synchronized
+    fun poll(): Pair<String, T>? {
+        val key = items.keys.firstOrNull() ?: return null
+        return key to items.remove(key)!!
+    }
+
+    /** An item that could not be sent goes back, unless a newer one of its kind came meanwhile. */
+    @Synchronized
+    fun putBack(key: String, item: T) {
+        if (key !in items) {
+            val rest = LinkedHashMap(items)
+            items.clear()
+            items[key] = item
+            items.putAll(rest)
+        }
+    }
+
+    @Synchronized
+    fun size(): Int = items.size
+}
+
+/**
+ * A disarm made on the phone that the computer has not taken yet: the event's JSON, kept through [load] and [save]
+ * (the app's preferences) so it outlives the service and the process. While it waits the phone must not arm on the
+ * computer's word: the computer still says "armed" from before, and following it would turn the camera back on that the
+ * owner just turned off. So whoever is about to arm sends it first ([deliver]); the computer then takes the disarm, or
+ * keeps an arm it was given after it (docs/SENTRY.md), and only then is its state followed again.
+ */
+class PendingDisarm(private val load: () -> String?, private val save: (String?) -> Unit) {
+    @Synchronized
+    fun note(body: String) = save(body)
+
+    val waiting: Boolean get() = load() != null
+
+    @Synchronized
+    fun forget() = save(null)
+
+    /**
+     * Sends the waiting disarm with [post], which returns the HTTP status, or null when the computer could not be
+     * reached. It is forgotten only once the computer took it (2xx). False only when the computer could not be reached.
+     */
+    fun deliver(post: (String) -> Int?): Boolean {
+        val body = synchronized(this) { load() } ?: return true
+        val code = post(body) ?: return false
+        // a newer disarm noted meanwhile still waits
+        if (code in 200..299) synchronized(this) { if (load() == body) save(null) }
+        return true
     }
 }
 
